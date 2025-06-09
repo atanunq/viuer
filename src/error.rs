@@ -22,6 +22,9 @@ pub enum ViuError {
     /// Boxed generic error.
     #[cfg(any(feature = "icy_sixel", all(feature = "sixel", windows)))]
     IcySixelError(String),
+    /// Error while loading SVG image with the [`resvg`] crate
+    #[cfg(feature = "print-file-svg")]
+    ReSVG(resvg::usvg::Error),
 }
 
 impl std::error::Error for ViuError {}
@@ -50,6 +53,13 @@ impl From<sixel_rs::status::Error> for ViuError {
     }
 }
 
+#[cfg(feature = "print-file-svg")]
+impl From<resvg::usvg::Error> for ViuError {
+    fn from(err: resvg::usvg::Error) -> Self {
+        ViuError::ReSVG(err)
+    }
+}
+
 impl std::fmt::Display for ViuError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -63,6 +73,8 @@ impl std::fmt::Display for ViuError {
             ViuError::SixelError(e) => write!(f, "Sixel error: {:?}", e),
             #[cfg(any(feature = "icy_sixel", all(feature = "sixel", windows)))]
             ViuError::IcySixelError(e) => write!(f, "Icy Sixel error: {:?}", e),
+            #[cfg(feature = "print-file-svg")]
+            ViuError::ReSVG(e) => write!(f, "ReSVG error: {}", e),
         }
     }
 }
