@@ -35,6 +35,9 @@ pub struct Config {
     /// Use Sixel protocol if the terminal supports it. Defaults to true.
     #[cfg(any(feature = "sixel", feature = "icy_sixel"))]
     pub use_sixel: bool,
+    /// Pixels per terminal cell for SVG rendering. Defaults to 16.
+    #[cfg(feature = "print-file-svg")]
+    pub svg_pixels_per_cell: u32,
 }
 
 impl std::default::Default for Config {
@@ -53,6 +56,8 @@ impl std::default::Default for Config {
             use_iterm: true,
             #[cfg(any(feature = "sixel", feature = "icy_sixel"))]
             use_sixel: true,
+            #[cfg(feature = "print-file-svg")]
+            svg_pixels_per_cell: 16,
         }
     }
 }
