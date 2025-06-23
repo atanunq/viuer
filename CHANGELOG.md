@@ -1,3 +1,6 @@
+## next
+- Add SVG rendering support under the `print-file-svg` feature flag
+
 ## 0.11.0
 - Add `Konsole` as a available terminal for iterm2 images
 - Add `stdin` internal argument to make printer utils testable
