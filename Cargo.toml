@@ -24,7 +24,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 tempfile = "3"
 termcolor = "1"
 icy_sixel = { version = "0.1", optional = true }
-resvg = { version = "0.45.1", optional = true }
+resvg = { version = "0.47.0", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 crossterm = { version = "0.29", default-features = false, features = ["windows"]}
@@ -37,7 +37,7 @@ default = []
 sixel = ["dep:icy_sixel", "dep:sixel-rs"]
 icy_sixel = ["dep:icy_sixel"]
 print-file = ["image/default-formats"] # Hide file printing behind a flag because it adds heavy dependencies.
-print-file-svg = ["print-file", "resvg"] # SVG support requires print-file and resvg dependency.
+print-file-svg = ["print-file", "resvg"] # Hide SVG support behind a flag because it requires an additional resvg dependency.
 
 [package.metadata.docs.rs]
 # Show all methods in the documentation, even the non-default ones.
