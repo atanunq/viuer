@@ -15,6 +15,36 @@ pub struct KittyPrinter;
 const TEMP_FILE_PREFIX: &str = ".tty-graphics-protocol.viuer.";
 static KITTY_SUPPORT: LazyLock<KittySupport> = LazyLock::new(check_kitty_support);
 
+fn tmux_passthrough_enabled() -> bool {
+    #[cfg(test)]
+    {
+        false
+    }
+
+    #[cfg(not(test))]
+    {
+        std::env::var_os("TMUX").is_some()
+    }
+}
+
+fn wrap_for_tmux(sequence: &str) -> String {
+    format!("\x1bPtmux;{}\x1b\\", sequence.replace('\x1b', "\x1b\x1b"))
+}
+
+fn write_kitty_sequence(stdout: &mut impl Write, sequence: &str) -> std::io::Result<()> {
+    if tmux_passthrough_enabled() {
+        write!(stdout, "{}", wrap_for_tmux(sequence))
+    } else {
+        write!(stdout, "{sequence}")
+    }
+}
+
+fn response_contains(response: &[Key], expected: &[Key]) -> bool {
+    response
+        .windows(expected.len())
+        .any(|window| window == expected)
+}
+
 /// Returns the terminal's support for the Kitty graphics protocol.
 pub fn get_kitty_support() -> KittySupport {
     *KITTY_SUPPORT
@@ -110,7 +140,7 @@ fn close_tmp_file(temp_file: NamedTempFile) -> ViuResult {
 
 /// Send & Wait for the DSR(Device Status Report) query.
 fn wait_for_dsr(stdin: &impl ReadKey, stdout: &mut impl Write) -> ViuResult {
-    write!(stdout, "\x1b[5n")?;
+    write_kitty_sequence(stdout, "\x1b[5n")?;
     stdout.flush()?;
 
     let mut response = Vec::new();
@@ -139,7 +169,7 @@ fn wait_for_dsr(stdin: &impl ReadKey, stdout: &mut impl Write) -> ViuResult {
 /// Query the terminal whether it can display inline images (the kitty image protocol base-line)
 fn has_remote_support(stdin: &impl ReadKey, stdout: &mut impl Write) -> ViuResult {
     // send the query
-    write!(
+    write_kitty_sequence(
         stdout,
         // First query send a query for kitty image protocol
         "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\",
@@ -192,7 +222,7 @@ fn has_remote_support(stdin: &impl ReadKey, stdout: &mut impl Write) -> ViuResul
 
     // The Graphics query and the device attributes response could theoretically be in any order
     // but most terminals will reply in a FIFO order
-    if response.len() >= expected.len() && response[..expected.len()] == expected {
+    if response_contains(&response, &expected) {
         return Ok(());
     }
 
@@ -211,16 +241,18 @@ fn has_local_support(stdin: &impl ReadKey, stdout: &mut impl Write) -> ViuResult
     let temp_file = store_in_tmp_file(raw_img)?;
 
     // send the query
-    write!(
+    write_kitty_sequence(
         stdout,
         // t=t tells Kitty it's reading from a temp file and will attempt to delete if afterwards
-        "\x1b_Gi=31,s=1,v=1,a=q,t=t;{}\x1b\\",
-        general_purpose::STANDARD.encode(
-            temp_file
-                .path()
-                .to_str()
-                .ok_or_else(|| ViuError::Io(Error::other("Could not convert path to &str")))?
-        )
+        &format!(
+            "\x1b_Gi=31,s=1,v=1,a=q,t=t;{}\x1b\\",
+            general_purpose::STANDARD.encode(
+                temp_file
+                    .path()
+                    .to_str()
+                    .ok_or_else(|| ViuError::Io(Error::other("Could not convert path to &str")))?
+            )
+        ),
     )?;
     stdout.flush()?;
 
@@ -255,7 +287,7 @@ fn has_local_support(stdin: &impl ReadKey, stdout: &mut impl Write) -> ViuResult
 
     // The Graphics query and the device attributes response could theoretically be in any order
     // but most terminals will reply in a FIFO order
-    if response.len() >= expected.len() && response[..expected.len()] == expected {
+    if response_contains(&response, &expected) {
         return Ok(());
     }
 
@@ -279,19 +311,21 @@ fn print_local(
     // get the desired width and height
     let (w, h) = find_best_fit(img, config.width, config.height);
 
-    write!(
+    write_kitty_sequence(
         stdout,
-        "\x1b_Gf=32,s={},v={},c={},r={},a=T,t=t;{}\x1b\\",
-        img.width(),
-        img.height(),
-        w,
-        h,
-        general_purpose::STANDARD.encode(
-            temp_file
-                .path()
-                .to_str()
-                .ok_or_else(|| ViuError::Io(Error::other("Could not convert path to &str")))?
-        )
+        &format!(
+            "\x1b_Gf=32,s={},v={},c={},r={},a=T,t=t;{}\x1b\\",
+            img.width(),
+            img.height(),
+            w,
+            h,
+            general_purpose::STANDARD.encode(
+                temp_file
+                    .path()
+                    .to_str()
+                    .ok_or_else(|| ViuError::Io(Error::other("Could not convert path to &str")))?
+            )
+        ),
     )?;
     stdout.flush()?;
 
@@ -323,21 +357,23 @@ fn print_remote(
     let first_chunk: String = iter.by_ref().take(4096).collect();
 
     // write the first chunk, which describes the image
-    write!(
+    write_kitty_sequence(
         stdout,
-        "\x1b_Gf=32,a=T,t=d,s={},v={},c={},r={},m=1;{}\x1b\\",
-        img.width(),
-        img.height(),
-        w,
-        h,
-        first_chunk
+        &format!(
+            "\x1b_Gf=32,a=T,t=d,s={},v={},c={},r={},m=1;{}\x1b\\",
+            img.width(),
+            img.height(),
+            w,
+            h,
+            first_chunk
+        ),
     )?;
 
     // write all the chunks, each containing 4096 bytes of data
     while iter.peek().is_some() {
         let chunk: String = iter.by_ref().take(4096).collect();
         let m = if iter.peek().is_some() { 1 } else { 0 };
-        write!(stdout, "\x1b_Gm={};{}\x1b\\", m, chunk)?;
+        write_kitty_sequence(stdout, &format!("\x1b_Gm={};{}\x1b\\", m, chunk))?;
     }
     stdout.flush()?;
     Ok((w, h))
@@ -362,6 +398,50 @@ mod tests {
 
     use super::*;
     use image::{DynamicImage, GenericImage};
+
+    #[test]
+    fn test_wrap_for_tmux() {
+        assert_eq!(
+            wrap_for_tmux("\x1b_Ga=T;AAAA\x1b\\"),
+            "\x1bPtmux;\x1b\x1b_Ga=T;AAAA\x1b\x1b\\\x1b\\"
+        );
+    }
+
+    #[test]
+    fn test_response_contains_expected_sequence() {
+        let expected = [
+            Key::UnknownEscSeq(['_'].into()),
+            Key::Char('G'),
+            Key::Char('i'),
+            Key::Char('='),
+            Key::Char('3'),
+            Key::Char('1'),
+            Key::Char(';'),
+            Key::Char('O'),
+            Key::Char('K'),
+            Key::UnknownEscSeq(vec!['\\']),
+        ];
+        let response = [
+            Key::UnknownEscSeq(vec!['[', '?', '1']),
+            Key::Char(';'),
+            Key::Char('2'),
+            Key::Char(';'),
+            Key::Char('4'),
+            Key::Char('c'),
+            Key::UnknownEscSeq(['_'].into()),
+            Key::Char('G'),
+            Key::Char('i'),
+            Key::Char('='),
+            Key::Char('3'),
+            Key::Char('1'),
+            Key::Char(';'),
+            Key::Char('O'),
+            Key::Char('K'),
+            Key::UnknownEscSeq(vec!['\\']),
+        ];
+
+        assert!(response_contains(&response, &expected));
+    }
 
     #[test]
     fn test_print_local() {
