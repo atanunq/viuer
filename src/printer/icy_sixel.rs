@@ -1,5 +1,5 @@
 use super::{adjust_offset, find_best_fit, Printer, ReadKey};
-use icy_sixel::sixel_string;
+use icy_sixel::SixelImage;
 use image::{imageops::FilterType, GenericImageView};
 
 #[derive(Debug)]
@@ -26,22 +26,15 @@ impl Printer for IcySixelPrinter {
 
         adjust_offset(stdout, config)?;
 
-        match sixel_string(
-            raw,
-            width as i32,
-            height as i32,
-            icy_sixel::PixelFormat::RGBA8888,
-            icy_sixel::DiffusionMethod::Auto,
-            icy_sixel::MethodForLargest::Auto,
-            icy_sixel::MethodForRep::Auto,
-            icy_sixel::Quality::AUTO,
-        ) {
-            Ok(output) => {
-                write!(stdout, "{output}")?;
-                stdout.flush()?;
-                Ok((w, h))
-            }
-            Err(error) => Err(crate::ViuError::IcySixelError(format!("{error}"))),
-        }
+        let sixel_img = SixelImage::from_rgba(raw.to_vec(), width as usize, height as usize);
+
+        let sixel_img = sixel_img
+            .encode()
+            .map_err(|e| crate::ViuError::IcySixelError(format!("{e}")))?;
+
+        write!(stdout, "{sixel_img}")?;
+        stdout.flush()?;
+
+        Ok((w, h))
     }
 }
