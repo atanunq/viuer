@@ -12,8 +12,8 @@ resolution images being displayed in specific environments:
 
 - [Kitty](https://sw.kovidgoyal.net/kitty/graphics-protocol.html)
 - [iTerm](https://iterm2.com/documentation-images.html)
-- [Sixel](https://github.com/saitoha/libsixel) (behind the `sixel`
-  feature gate)
+- Sixel graphics via the pure-Rust `icy_sixel` backend (enabled by default;
+  the legacy `sixel` feature aliases `icy_sixel`)
 
 For a demo of the library's usage and example screenshots, see
 [`viu`](https://github.com/atanunq/viu?tab=readme-ov-file#examples).
@@ -37,6 +37,7 @@ print(&img, &conf).expect("Image printing failed.");
 ```
 
 And with the `print-file` feature, `viuer` can work with files, too:
+
 ```rust
 use viuer::{print_from_file, Config};
 

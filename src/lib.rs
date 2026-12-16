@@ -68,7 +68,7 @@ pub use error::{ViuError, ViuResult};
 pub use printer::{get_kitty_support, is_iterm_supported, resize, KittySupport};
 pub use utils::terminal_size;
 
-#[cfg(any(feature = "sixel", feature = "icy_sixel"))]
+#[cfg(feature = "icy_sixel")]
 pub use printer::is_sixel_supported;
 
 /// Default printing method. Uses either iTerm or Kitty graphics protocol, if supported,
@@ -148,14 +148,9 @@ pub fn print_from_file<P: AsRef<Path>>(filename: P, config: &Config) -> ViuResul
 
 // Choose the appropriate printer to use based on user config and availability
 fn choose_printer(config: &Config) -> PrinterType {
-    #[cfg(any(feature = "icy_sixel", all(feature = "sixel", windows)))]
+    #[cfg(feature = "icy_sixel")]
     if config.use_sixel && is_sixel_supported() {
         return PrinterType::IcySixel;
-    }
-
-    #[cfg(all(feature = "sixel", not(windows)))]
-    if config.use_sixel && is_sixel_supported() {
-        return PrinterType::Sixel;
     }
 
     if config.use_iterm && is_iterm_supported() {
