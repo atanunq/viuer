@@ -1,3 +1,7 @@
+## Unreleased
+- Remove `sixel-rs` dependency. `sixel` feature now points to the `icy_sixel` implementation
+- Enable `icy_sixel` feature by default
+
 ## 0.11.0
 - Add `Konsole` as a available terminal for iterm2 images
 - Add `stdin` internal argument to make printer utils testable

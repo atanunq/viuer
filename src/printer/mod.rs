@@ -15,19 +15,14 @@ pub use block::BlockPrinter;
 mod kitty;
 pub use kitty::{get_kitty_support, KittyPrinter, KittySupport};
 
-#[cfg(all(feature = "sixel", not(windows)))]
-mod sixel;
-#[cfg(all(feature = "sixel", not(windows)))]
-pub use self::sixel::SixelPrinter;
-
-#[cfg(any(feature = "icy_sixel", all(feature = "sixel", windows)))]
+#[cfg(feature = "icy_sixel")]
 mod icy_sixel;
-#[cfg(any(feature = "icy_sixel", all(feature = "sixel", windows)))]
+#[cfg(feature = "icy_sixel")]
 pub use self::icy_sixel::IcySixelPrinter;
 
-#[cfg(any(feature = "sixel", feature = "icy_sixel"))]
+#[cfg(feature = "icy_sixel")]
 mod sixel_util;
-#[cfg(any(feature = "sixel", feature = "icy_sixel"))]
+#[cfg(feature = "icy_sixel")]
 pub use self::sixel_util::is_sixel_supported;
 
 mod iterm;
@@ -74,9 +69,7 @@ pub enum PrinterType {
     Block,
     Kitty,
     iTerm,
-    #[cfg(all(feature = "sixel", not(windows)))]
-    Sixel,
-    #[cfg(any(feature = "icy_sixel", all(feature = "sixel", windows)))]
+    #[cfg(feature = "icy_sixel")]
     IcySixel,
 }
 
@@ -92,9 +85,7 @@ impl Printer for PrinterType {
             PrinterType::Block => BlockPrinter.print(stdin, stdout, img, config),
             PrinterType::Kitty => KittyPrinter.print(stdin, stdout, img, config),
             PrinterType::iTerm => iTermPrinter.print(stdin, stdout, img, config),
-            #[cfg(all(feature = "sixel", not(windows)))]
-            PrinterType::Sixel => SixelPrinter.print(stdin, stdout, img, config),
-            #[cfg(any(feature = "icy_sixel", all(feature = "sixel", windows)))]
+            #[cfg(feature = "icy_sixel")]
             PrinterType::IcySixel => IcySixelPrinter.print(stdin, stdout, img, config),
         }
     }
@@ -111,9 +102,7 @@ impl Printer for PrinterType {
             PrinterType::Block => BlockPrinter.print_from_file(stdin, stdout, filename, config),
             PrinterType::Kitty => KittyPrinter.print_from_file(stdin, stdout, filename, config),
             PrinterType::iTerm => iTermPrinter.print_from_file(stdin, stdout, filename, config),
-            #[cfg(all(feature = "sixel", not(windows)))]
-            PrinterType::Sixel => SixelPrinter.print_from_file(stdin, stdout, filename, config),
-            #[cfg(any(feature = "icy_sixel", all(feature = "sixel", windows)))]
+            #[cfg(feature = "icy_sixel")]
             PrinterType::IcySixel => {
                 IcySixelPrinter.print_from_file(stdin, stdout, filename, config)
             }
