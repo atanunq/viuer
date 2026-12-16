@@ -1,4 +1,5 @@
 use crate::error::{ViuError, ViuResult};
+use crate::printer::read_key::{terminal_text, RawModeGuard};
 use crate::printer::{adjust_offset, find_best_fit, Printer, ReadKey};
 use crate::utils::terminal_size;
 use crate::Config;
@@ -13,6 +14,10 @@ use tempfile::NamedTempFile;
 pub struct KittyPrinter;
 
 const TEMP_FILE_PREFIX: &str = ".tty-graphics-protocol.viuer.";
+// DSR response: CSI 0 n, as specified by the terminal device-status-report protocol.
+const DSR_RESPONSE_END: &str = "\x1b[0n";
+// Kitty replies terminate with ST (ESC backslash), per the Kitty graphics protocol.
+const KITTY_RESPONSE_END: &str = "\x1b\\";
 static KITTY_SUPPORT: LazyLock<KittySupport> = LazyLock::new(check_kitty_support);
 
 /// Returns the terminal's support for the Kitty graphics protocol.
@@ -78,6 +83,11 @@ pub enum KittySupport {
 
 /// Check if Kitty protocol can be used
 fn check_kitty_support() -> KittySupport {
+    // Keep raw mode active across both queries so their replies are never echoed.
+    let Ok(_raw_mode) = RawModeGuard::new() else {
+        return KittySupport::None;
+    };
+
     let mut stdout = std::io::stdout();
     let term = Term::stdout();
 
@@ -115,21 +125,18 @@ fn wait_for_dsr(stdin: &impl ReadKey, stdout: &mut impl Write) -> ViuResult {
 
     let mut response = Vec::new();
 
-    // assign it once instead of having to allocate a vector with static content in each loop
-    let end_seq = Key::UnknownEscSeq(vec!['[', '0', 'n']);
-
     while let Ok(key) = stdin.read_key() {
-        // The response will end with Esc('x1b'), followed by Backslash('\').
-        // Also, break if the Unknown key is found, which is returned when we're not in a tty
-        // https://sw.kovidgoyal.net/kitty/graphics-protocol/#display-images-on-screen
-        let should_break = key == end_seq || key == Key::Unknown;
+        // Stop if there is no usable input, for example when stdin is not a terminal.
+        let should_break = key == Key::Unknown;
         response.push(key);
-        if should_break {
+        // Reconstruct keys before checking, since the CSI response may be split across reads.
+        if should_break || terminal_text(&response).ends_with(DSR_RESPONSE_END) {
             break;
         }
     }
 
-    if response.len() == 1 && response.last().unwrap() == &end_seq {
+    // Only the expected DSR reply means the terminal has finished reading the image file.
+    if terminal_text(&response) == DSR_RESPONSE_END {
         return Ok(());
     }
 
@@ -151,48 +158,18 @@ fn has_remote_support(stdin: &impl ReadKey, stdout: &mut impl Write) -> ViuResul
 
     let mut response = Vec::new();
 
-    // determine if we had the "primary device attributes" reply, as otherwise "c" *could* be part of another query response beforehand
-    let mut had_pda: bool = false;
-
     while let Ok(key) = stdin.read_key() {
-        // this sequenece is also called "CSI ? 6" in "Terminal Response" at https://vt100.net/docs/vt510-rm/DA1.html
-        // Though it seems the "6" (and "4") is not actually required if the vt is at a different level
-        // meaning if we test explicitly for "6" it would never exit
-        if let Key::UnknownEscSeq(esc_seq) = &key {
-            if esc_seq.starts_with(&['[', '?']) {
-                had_pda = true;
-            }
-        }
-
-        // The "primary device attributes" response will end with a "c" character
-        // see "Terminal Response" at https://vt100.net/docs/vt510-rm/DA1.html
-        // Alternatively, terminate on unknown keys, this could for example happen in cargo test with a `console::Term` read_key, for some reason
-        let should_break = (had_pda && key == Key::Char('c')) || key == Key::Unknown;
-
+        let should_break = key == Key::Unknown;
         response.push(key);
-
-        if should_break {
+        let text = terminal_text(&response);
+        if should_break || (text.contains("\x1b[?") && text.ends_with('c')) {
             break;
         }
     }
 
-    // The Graphics query response
-    let expected = [
-        Key::UnknownEscSeq(['_'].into()),
-        Key::Char('G'),
-        Key::Char('i'),
-        Key::Char('='),
-        Key::Char('3'),
-        Key::Char('1'),
-        Key::Char(';'),
-        Key::Char('O'),
-        Key::Char('K'),
-        Key::UnknownEscSeq(vec!['\\']),
-    ];
-
-    // The Graphics query and the device attributes response could theoretically be in any order
-    // but most terminals will reply in a FIFO order
-    if response.len() >= expected.len() && response[..expected.len()] == expected {
+    let response_text = terminal_text(&response);
+    let kitty_ok_response = format!("\x1b_Gi=31;OK{KITTY_RESPONSE_END}");
+    if response_text.contains(&kitty_ok_response) {
         return Ok(());
     }
 
@@ -227,35 +204,18 @@ fn has_local_support(stdin: &impl ReadKey, stdout: &mut impl Write) -> ViuResult
     let mut response = Vec::new();
 
     while let Ok(key) = stdin.read_key() {
-        // The response will end with Esc('x1b'), followed by Backslash('\').
-        // Also, break if the Unknown key is found, which is returned when we're not in a tty
-        // https://sw.kovidgoyal.net/kitty/graphics-protocol/#display-images-on-screen
-        let should_break = key == Key::UnknownEscSeq(vec!['\\']) || key == Key::Unknown;
+        let should_break = key == Key::Unknown;
         response.push(key);
-        if should_break {
+        if should_break || terminal_text(&response).contains(KITTY_RESPONSE_END) {
             break;
         }
     }
 
     close_tmp_file(temp_file)?;
 
-    // The Graphics query response
-    let expected = [
-        Key::UnknownEscSeq(['_'].into()),
-        Key::Char('G'),
-        Key::Char('i'),
-        Key::Char('='),
-        Key::Char('3'),
-        Key::Char('1'),
-        Key::Char(';'),
-        Key::Char('O'),
-        Key::Char('K'),
-        Key::UnknownEscSeq(vec!['\\']),
-    ];
-
-    // The Graphics query and the device attributes response could theoretically be in any order
-    // but most terminals will reply in a FIFO order
-    if response.len() >= expected.len() && response[..expected.len()] == expected {
+    let response_text = terminal_text(&response);
+    let kitty_ok_response = format!("\x1b_Gi=31;OK{KITTY_RESPONSE_END}");
+    if response_text.contains(&kitty_ok_response) {
         return Ok(());
     }
 
