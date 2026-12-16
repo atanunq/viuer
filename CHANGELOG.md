@@ -1,4 +1,4 @@
-## Unreleased
+## 0.12.0
 - Remove `sixel-rs` dependency. `sixel` feature now points to the `icy_sixel` implementation
 - Enable `icy_sixel` feature by default
 
