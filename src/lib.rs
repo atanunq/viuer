@@ -4,11 +4,14 @@
 
 //! Library to display images in the terminal.
 //!
-//! This library contains functionality extracted from the [`viu`](https://github.com/atanunq/viu) crate.
-//! It aims to provide an easy to use interface to print images in the terminal. Uses some abstractions
-//! provided by the [`image`] crate. [Kitty](https://sw.kovidgoyal.net/kitty/graphics-protocol.html)
-//! and [iTerm](https://iterm2.com/documentation-images.html) graphic protocols are supported and used by default,
-//! if detected. If not, `viuer` will fallback to using regular half blocks instead (▄ and ▀).
+//! Extracted from [`viu`](https://github.com/atanunq/viu), this library displays images from the
+//! [`image`] crate using Sixel, [iTerm](https://iterm2.com/documentation-images.html), or
+//! [Kitty](https://sw.kovidgoyal.net/kitty/graphics-protocol.html) graphics. Sixel support is
+//! provided by the `icy_sixel` feature, enabled by default.
+//!
+//! By default, `viuer` detects which protocols the terminal supports, preferring Sixel, then iTerm,
+//! then Kitty, and falls back to Unicode half blocks (▄ and ▀). Set [Config::protocol] to choose
+//! the output explicitly.
 //!
 //! ## Basic Usage
 //! The default features of this crate can only work with [image::DynamicImage]. The below example
