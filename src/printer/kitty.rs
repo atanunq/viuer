@@ -1,3 +1,4 @@
+use super::iterm::is_iterm_terminal;
 use crate::error::{ViuError, ViuResult};
 use crate::printer::read_key::{terminal_text, RawModeGuard};
 use crate::printer::{adjust_offset, find_best_fit, Printer, ReadKey};
@@ -45,7 +46,7 @@ impl Printer for KittyPrinter {
             }
         }?;
 
-        print_newline(stdout, config, result.0)?;
+        finish_placement(stdout, config, result.0)?;
 
         Ok(result)
     }
@@ -55,13 +56,16 @@ impl Printer for KittyPrinter {
     // fn print_from_file(&self, filename: &str, config: &Config) -> ViuResult<(u32, u32)> {}
 }
 
-/// The cursor is pushed to the next line by Kitty if the image reaches the terminal's boundary.
-/// We must do it only if the image is smaller, otherwise we end up with a blank line.
-/// See <https://github.com/atanunq/viuer/pull/90#discussion_r2557013728>
-///
-/// Could be done with a cursor check through `crossterm::cursor::position`,
-/// but that alone doesn't justify enabling the `events` feature.
-fn print_newline(stdout: &mut impl Write, config: &Config, width: u32) -> ViuResult {
+fn finish_placement(stdout: &mut impl Write, config: &Config, width: u32) -> ViuResult {
+    // iTerm2 moves below the image but leaves the cursor in the image's rightmost column
+    // or just past it. Return to the first column without adding a blank line.
+    if is_iterm_terminal() {
+        write!(stdout, "\r")?;
+        return Ok(());
+    }
+
+    // Kitty wraps to the next line when the image reaches the right edge.
+    // See <https://github.com/atanunq/viuer/pull/90#discussion_r2557013728>
     let (term_w, _) = terminal_size();
     if config.x + (width as u16) < term_w {
         writeln!(stdout)?;
@@ -281,15 +285,19 @@ fn print_remote(
     let (w, h) = find_best_fit(img, config.width, config.height);
 
     let first_chunk: String = iter.by_ref().take(4096).collect();
+    // m=0 finishes the transfer, even when the entire image fits in the first chunk.
+    let more_chunks = u8::from(iter.peek().is_some());
 
-    // write the first chunk, which describes the image
+    // q=2 suppresses replies. Set it on every chunk because iTerm2 can reply
+    // to the final chunk even when the first already requested silence.
     write!(
         stdout,
-        "\x1b_Gf=32,a=T,t=d,s={},v={},c={},r={},m=1;{}\x1b\\",
+        "\x1b_Gf=32,a=T,t=d,q=2,s={},v={},c={},r={},m={};{}\x1b\\",
         img.width(),
         img.height(),
         w,
         h,
+        more_chunks,
         first_chunk
     )?;
 
@@ -297,7 +305,7 @@ fn print_remote(
     while iter.peek().is_some() {
         let chunk: String = iter.by_ref().take(4096).collect();
         let m = if iter.peek().is_some() { 1 } else { 0 };
-        write!(stdout, "\x1b_Gm={};{}\x1b\\", m, chunk)?;
+        write!(stdout, "\x1b_Gm={},q=2;{}\x1b\\", m, chunk)?;
     }
     stdout.flush()?;
     Ok((w, h))
@@ -372,9 +380,20 @@ mod tests {
 
         assert_eq!(
             result,
-            "\x1b[6;3H\x1b_Gf=32,a=T,t=d,s=1,v=2,c=1,r=1,m=1;AAAAAAIEBgg=\x1b\\"
+            "\x1b[6;3H\x1b_Gf=32,a=T,t=d,q=2,s=1,v=2,c=1,r=1,m=0;AAAAAAIEBgg=\x1b\\"
         );
         assert!(test_response.reached_end());
+    }
+
+    #[test]
+    fn test_print_remote_suppresses_replies_on_continuation_chunks() {
+        let img = DynamicImage::new_rgba8(32, 32);
+        let mut output = Vec::new();
+        print_remote(&TestKeys::new(&[]), &mut output, &img, &Config::default()).unwrap();
+
+        let result = std::str::from_utf8(&output).unwrap();
+        assert!(result.contains("\x1b_Gf=32,a=T,t=d,q=2,"));
+        assert!(result.contains("\x1b_Gm=0,q=2;"));
     }
 
     #[test]
