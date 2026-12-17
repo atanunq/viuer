@@ -1,3 +1,6 @@
+#[cfg(feature = "icy_sixel")]
+use crate::printer::is_sixel_supported;
+use crate::printer::{get_kitty_support, is_iterm_supported, KittySupport, Protocol};
 use crate::utils;
 
 /// Configuration struct to customize printing behaviour.
@@ -28,6 +31,9 @@ pub struct Config {
     pub height: Option<u32>,
     /// Use truecolor if the terminal supports it. Defaults to true.
     pub truecolor: bool,
+    /// Force a protocol without detecting terminal support or consulting the `use_*` settings.
+    /// `None` (the default) auto-detects among the enabled protocols and falls back to half blocks.
+    pub protocol: Option<Protocol>,
     /// Use Kitty protocol if the terminal supports it. Defaults to true.
     pub use_kitty: bool,
     /// Use iTerm protocol if the terminal supports it. Defaults to true.
@@ -35,6 +41,31 @@ pub struct Config {
     /// Use Sixel protocol if the terminal supports it. Defaults to true.
     #[cfg(feature = "icy_sixel")]
     pub use_sixel: bool,
+}
+
+impl Config {
+    /// Returns the protocol that printing will use.
+    ///
+    /// With no forced protocol, tries enabled backends in order: Sixel, iTerm, then Kitty.
+    /// Detection may query the terminal. If none are available, returns half blocks.
+    pub fn resolved_protocol(&self) -> Protocol {
+        if let Some(protocol) = self.protocol {
+            return protocol;
+        }
+
+        #[cfg(feature = "icy_sixel")]
+        if self.use_sixel && is_sixel_supported() {
+            return Protocol::Sixel;
+        }
+
+        if self.use_iterm && is_iterm_supported() {
+            Protocol::ITerm
+        } else if self.use_kitty && get_kitty_support() != KittySupport::None {
+            Protocol::Kitty
+        } else {
+            Protocol::Blocks
+        }
+    }
 }
 
 impl std::default::Default for Config {
@@ -49,6 +80,7 @@ impl std::default::Default for Config {
             width: None,
             height: None,
             truecolor: utils::truecolor_available(),
+            protocol: None,
             use_kitty: true,
             use_iterm: true,
             #[cfg(feature = "icy_sixel")]

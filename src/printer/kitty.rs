@@ -3,7 +3,7 @@ use crate::error::{ViuError, ViuResult};
 use crate::printer::read_key::{terminal_text, RawModeGuard};
 use crate::printer::{adjust_offset, find_best_fit, Printer, ReadKey};
 use crate::utils::terminal_size;
-use crate::Config;
+use crate::{Config, Protocol};
 use base64::{engine::general_purpose, Engine};
 use console::{Key, Term};
 use std::io::Write;
@@ -34,7 +34,15 @@ impl Printer for KittyPrinter {
         img: &image::DynamicImage,
         config: &Config,
     ) -> ViuResult<(u32, u32)> {
-        let result = match get_kitty_support() {
+        let support = if config.protocol == Some(Protocol::Kitty) {
+            // File transfer is faster, but checking whether the terminal can read our
+            // temporary file requires a reply. Forced output skips that probe and sends
+            // the image inline, which works without waiting for the terminal.
+            KittySupport::Remote
+        } else {
+            get_kitty_support()
+        };
+        let result = match support {
             KittySupport::None => Err(ViuError::KittyNotSupported),
             KittySupport::Local => {
                 // print from file
@@ -364,6 +372,7 @@ mod tests {
         let config = Config {
             x: 2,
             y: 5,
+            protocol: Some(Protocol::Kitty),
             ..Default::default()
         };
 
@@ -373,13 +382,15 @@ mod tests {
         let test_response = TestKeys::new(&test_data);
 
         assert_eq!(
-            print_remote(&test_response, &mut vec, &img, &config).unwrap(),
+            KittyPrinter
+                .print(&test_response, &mut vec, &img, &config)
+                .unwrap(),
             (1, 1)
         );
         let result = std::str::from_utf8(&vec).unwrap();
 
         assert_eq!(
-            result,
+            result.trim_end_matches(['\r', '\n']),
             "\x1b[6;3H\x1b_Gf=32,a=T,t=d,q=2,s=1,v=2,c=1,r=1,m=0;AAAAAAIEBgg=\x1b\\"
         );
         assert!(test_response.reached_end());
