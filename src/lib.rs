@@ -56,7 +56,7 @@ use crossterm::{
     execute,
 };
 use image::DynamicImage;
-use printer::{Printer, PrinterType};
+use printer::Printer;
 
 mod config;
 mod error;
@@ -65,14 +65,13 @@ mod utils;
 
 pub use config::Config;
 pub use error::{ViuError, ViuResult};
-pub use printer::{get_kitty_support, is_iterm_supported, resize, KittySupport};
+pub use printer::{get_kitty_support, is_iterm_supported, resize, KittySupport, Protocol};
 pub use utils::terminal_size;
 
 #[cfg(feature = "icy_sixel")]
 pub use printer::is_sixel_supported;
 
-/// Default printing method. Uses either iTerm or Kitty graphics protocol, if supported,
-/// and half blocks otherwise.
+/// Prints an image using the protocol selected by [Config::resolved_protocol].
 ///
 /// Check the [Config] struct for all customization options.
 /// ## Example
@@ -103,7 +102,9 @@ pub fn print(img: &DynamicImage, config: &Config) -> ViuResult<(u32, u32)> {
     // This is required to get a "Term" instance for "::read_key"
     let term = Term::stdout();
 
-    let (w, h) = choose_printer(config).print(&term, &mut stdout, img, config)?;
+    let (w, h) = config
+        .resolved_protocol()
+        .print(&term, &mut stdout, img, config)?;
 
     if config.restore_cursor {
         execute!(&mut stdout, RestorePosition)?;
@@ -137,27 +138,12 @@ pub fn print_from_file<P: AsRef<Path>>(filename: P, config: &Config) -> ViuResul
     // This is required to get a "Term" instance for "::read_key"
     let term = Term::stdout();
 
-    let (w, h) = choose_printer(config).print_from_file(&term, &mut stdout, filename, config)?;
+    let protocol = config.resolved_protocol();
+    let (w, h) = protocol.print_from_file(&term, &mut stdout, filename, config)?;
 
     if config.restore_cursor {
         execute!(&mut stdout, RestorePosition)?;
     };
 
     Ok((w, h))
-}
-
-// Choose the appropriate printer to use based on user config and availability
-fn choose_printer(config: &Config) -> PrinterType {
-    #[cfg(feature = "icy_sixel")]
-    if config.use_sixel && is_sixel_supported() {
-        return PrinterType::IcySixel;
-    }
-
-    if config.use_iterm && is_iterm_supported() {
-        PrinterType::iTerm
-    } else if config.use_kitty && get_kitty_support() != KittySupport::None {
-        PrinterType::Kitty
-    } else {
-        PrinterType::Block
-    }
 }

@@ -63,17 +63,21 @@ pub trait Printer {
     }
 }
 
-#[allow(non_camel_case_types)]
-#[derive(Debug, Clone, Copy)]
-pub enum PrinterType {
-    Block,
+/// The protocol used to display an image in the terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    /// Colored Unicode half blocks.
+    Blocks,
+    /// Kitty graphics protocol.
     Kitty,
-    iTerm,
+    /// iTerm inline images protocol.
+    ITerm,
+    /// Sixel graphics, available with the `icy_sixel` feature.
     #[cfg(feature = "icy_sixel")]
-    IcySixel,
+    Sixel,
 }
 
-impl Printer for PrinterType {
+impl Printer for Protocol {
     fn print(
         &self,
         stdin: &impl ReadKey,
@@ -82,11 +86,11 @@ impl Printer for PrinterType {
         config: &Config,
     ) -> ViuResult<(u32, u32)> {
         match self {
-            PrinterType::Block => BlockPrinter.print(stdin, stdout, img, config),
-            PrinterType::Kitty => KittyPrinter.print(stdin, stdout, img, config),
-            PrinterType::iTerm => iTermPrinter.print(stdin, stdout, img, config),
+            Protocol::Blocks => BlockPrinter.print(stdin, stdout, img, config),
+            Protocol::Kitty => KittyPrinter.print(stdin, stdout, img, config),
+            Protocol::ITerm => iTermPrinter.print(stdin, stdout, img, config),
             #[cfg(feature = "icy_sixel")]
-            PrinterType::IcySixel => IcySixelPrinter.print(stdin, stdout, img, config),
+            Protocol::Sixel => IcySixelPrinter.print(stdin, stdout, img, config),
         }
     }
 
@@ -99,13 +103,11 @@ impl Printer for PrinterType {
         config: &Config,
     ) -> ViuResult<(u32, u32)> {
         match self {
-            PrinterType::Block => BlockPrinter.print_from_file(stdin, stdout, filename, config),
-            PrinterType::Kitty => KittyPrinter.print_from_file(stdin, stdout, filename, config),
-            PrinterType::iTerm => iTermPrinter.print_from_file(stdin, stdout, filename, config),
+            Protocol::Blocks => BlockPrinter.print_from_file(stdin, stdout, filename, config),
+            Protocol::Kitty => KittyPrinter.print_from_file(stdin, stdout, filename, config),
+            Protocol::ITerm => iTermPrinter.print_from_file(stdin, stdout, filename, config),
             #[cfg(feature = "icy_sixel")]
-            PrinterType::IcySixel => {
-                IcySixelPrinter.print_from_file(stdin, stdout, filename, config)
-            }
+            Protocol::Sixel => IcySixelPrinter.print_from_file(stdin, stdout, filename, config),
         }
     }
 }
