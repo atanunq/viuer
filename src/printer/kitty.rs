@@ -35,7 +35,9 @@ impl Printer for KittyPrinter {
         config: &Config,
     ) -> ViuResult<(u32, u32)> {
         let support = if config.protocol == Some(Protocol::Kitty) {
-            // Inline transfer does not require checking whether the terminal can read a local file.
+            // File transfer is faster, but checking whether the terminal can read our
+            // temporary file requires a reply. Forced output skips that probe and sends
+            // the image inline, which works without waiting for the terminal.
             KittySupport::Remote
         } else {
             get_kitty_support()
