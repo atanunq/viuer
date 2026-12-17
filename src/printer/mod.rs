@@ -3,6 +3,7 @@ use crate::error::{ViuError, ViuResult};
 use crate::utils::terminal_size;
 use crossterm::cursor::{MoveRight, MoveTo, MoveToPreviousLine};
 use crossterm::execute;
+use crossterm::terminal::{window_size, WindowSize};
 use image::{DynamicImage, GenericImageView};
 use std::io::Write;
 
@@ -134,22 +135,64 @@ pub fn resize(img: &DynamicImage, width: Option<u32>, height: Option<u32>) -> Dy
 /// - If both are None, the image will be resized to fit in the terminal. Aspect ratio is preserved.
 /// - If only one is provided and the other is None, it will fit the image in the provided boundary. Aspect ratio is preserved.
 /// - If both are provided, the image will be resized to match the new size. Aspect ratio is **not** preserved.
-///
-/// Example:
-/// Use None for both dimensions to use terminal size (80x24) instead.
-/// The image ratio is 2:1, the terminal can be split into 80x46 squares.
-/// The best fit would be to use the whole width (80) and 40 vertical squares,
-/// which is equivalent to 20 terminal cells.
-///
-/// let img = image::DynamicImage::ImageRgba8(image::RgbaImage::new(160, 80));
-/// let (w, h) = find_best_fit(&img, None, None);
-/// assert_eq!(w, 80);
-/// assert_eq!(h, 20);
-//TODO: it might make more sense to change signiture from img to (width, height)
 fn find_best_fit(img: &DynamicImage, width: Option<u32>, height: Option<u32>) -> (u32, u32) {
+    if let (Some(w), Some(h)) = (width, height) {
+        return (w, h);
+    }
+
+    // Keep unit tests independent of the terminal that runs them.
+    let window = if cfg!(test) {
+        None
+    } else {
+        window_size()
+            .ok()
+            .filter(|size| size.columns > 0 && size.rows > 0 && size.width > 0 && size.height > 0)
+    };
+    match window {
+        Some(window) => fit_to_window(img, width, height, &window),
+        None => fit_without_cell_dimensions(img, width, height),
+    }
+}
+
+fn fit_to_window(
+    img: &DynamicImage,
+    width: Option<u32>,
+    height: Option<u32>,
+    window: &WindowSize,
+) -> (u32, u32) {
+    let columns = u32::from(window.columns);
+    let (max_width, max_height) = match (width, height) {
+        (Some(w), Some(h)) => return (w, h),
+        // Pass explicit widths through even if a terminal may scale them down.
+        (Some(w), None) => (w, u32::MAX),
+        (None, Some(h)) => (columns, h),
+        // Leave one row for the next prompt when fitting to the window.
+        (None, None) => (columns, u32::from((window.rows - 1).max(1))),
+    };
+
+    // The size in cells must account for the actual shape of each cell.
+    let cell_width = f64::from(window.width) / f64::from(window.columns);
+    let cell_height = f64::from(window.height) / f64::from(window.rows);
+    let rows_per_column =
+        f64::from(img.height()) * cell_width / (f64::from(img.width()) * cell_height);
+    let width_limit = f64::from(max_width.min(img.width()));
+    let width = width_limit.min(f64::from(max_height) / rows_per_column);
+    let height = width * rows_per_column;
+
+    (
+        width.ceil() as u32,
+        (height.ceil() as u32).max(1).min(max_height),
+    )
+}
+
+// When pixel dimensions are unavailable, fall back to cells twice as tall as they are wide.
+fn fit_without_cell_dimensions(
+    img: &DynamicImage,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> (u32, u32) {
     let (img_width, img_height) = img.dimensions();
 
-    // Match user's width and height preferences
     match (width, height) {
         (None, None) => {
             let (term_w, term_h) = terminal_size();
@@ -161,11 +204,8 @@ fn find_best_fit(img: &DynamicImage, width: Option<u32>, height: Option<u32>) ->
             let h = if h == term_h as u32 { h - 1 } else { h };
             (w, h)
         }
-        // Either width or height is specified, will fit and preserve aspect ratio.
         (Some(w), None) => fit_dimensions(img_width, img_height, w, img_height),
         (None, Some(h)) => fit_dimensions(img_width, img_height, img_width, h),
-
-        // Both width and height are specified, will resize to match exactly
         (Some(w), Some(h)) => (w, h),
     }
 }
@@ -334,6 +374,37 @@ mod tests {
     }
 
     // Best fit tests
+
+    #[test]
+    fn fit_uses_reported_cell_proportions() {
+        let img = DynamicImage::new_rgba8(320, 160);
+        let window = WindowSize {
+            columns: 80,
+            rows: 25,
+            width: 1120,
+            height: 850,
+        };
+        assert_eq!(fit_to_window(&img, None, None, &window), (80, 17));
+        assert_eq!(fit_without_cell_dimensions(&img, None, None), (80, 20));
+        assert_eq!(fit_to_window(&img, Some(40), None, &window), (40, 9));
+        assert_eq!(fit_to_window(&img, Some(120), None, &window), (120, 25));
+        assert_eq!(fit_to_window(&img, None, Some(10), &window), (49, 10));
+
+        let wide = DynamicImage::new_rgba8(320, 80);
+        assert_eq!(fit_to_window(&wide, None, Some(10), &window), (80, 9));
+    }
+
+    #[test]
+    fn fit_uses_full_width_for_bfa_aspect_ratio_in_wide_window() {
+        let img = DynamicImage::new_rgba8(256, 144);
+        let window = WindowSize {
+            columns: 156,
+            rows: 40,
+            width: 2184,
+            height: 1360,
+        };
+        assert_eq!(fit_to_window(&img, None, None, &window), (156, 37));
+    }
 
     #[test]
     fn find_best_fit_none() {
