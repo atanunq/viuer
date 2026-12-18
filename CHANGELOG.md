@@ -1,3 +1,6 @@
+## Unreleased
+- Stop enabling the unused AVIF encoder in `print-file` to reduce the number of dependencies
+
 ## 0.13.0
 - Rename the internal `PrinterType` enum to `Protocol` and export it as `viuer::Protocol`.
 - Add `Config::protocol` to select a rendering protocol explicitly, bypassing terminal capability
