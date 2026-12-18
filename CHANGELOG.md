@@ -1,4 +1,4 @@
-## Unreleased
+## 0.14.0
 - Stop enabling the unused AVIF encoder in `print-file` to reduce the number of dependencies
 
 ## 0.13.0
