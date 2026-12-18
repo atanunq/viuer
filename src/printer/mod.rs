@@ -11,8 +11,8 @@ use std::io::Write;
 use std::path::Path;
 
 mod block;
-use block::masks::SUBPIXEL64_COLUMNS;
 pub use block::BlockPrinter;
+use block::SubBlockPrinter;
 
 mod kitty;
 pub use kitty::{get_kitty_support, KittyPrinter, KittySupport};
@@ -70,6 +70,8 @@ pub trait Printer {
 pub enum Protocol {
     /// Colored Unicode half blocks.
     Blocks,
+    /// Colored Unicode fractional blocks and quadrants.
+    SubBlocks,
     /// Kitty graphics protocol.
     Kitty,
     /// iTerm inline images protocol.
@@ -89,6 +91,7 @@ impl Printer for Protocol {
     ) -> ViuResult<(u32, u32)> {
         match self {
             Protocol::Blocks => BlockPrinter.print(stdin, stdout, img, config),
+            Protocol::SubBlocks => SubBlockPrinter.print(stdin, stdout, img, config),
             Protocol::Kitty => KittyPrinter.print(stdin, stdout, img, config),
             Protocol::ITerm => iTermPrinter.print(stdin, stdout, img, config),
             #[cfg(feature = "icy_sixel")]
@@ -106,6 +109,7 @@ impl Printer for Protocol {
     ) -> ViuResult<(u32, u32)> {
         match self {
             Protocol::Blocks => BlockPrinter.print_from_file(stdin, stdout, filename, config),
+            Protocol::SubBlocks => SubBlockPrinter.print_from_file(stdin, stdout, filename, config),
             Protocol::Kitty => KittyPrinter.print_from_file(stdin, stdout, filename, config),
             Protocol::ITerm => iTermPrinter.print_from_file(stdin, stdout, filename, config),
             #[cfg(feature = "icy_sixel")]
@@ -126,15 +130,6 @@ pub fn resize(img: &DynamicImage, width: Option<u32>, height: Option<u32>) -> Dy
         w,
         2 * h - img.height() % 2,
         image::imageops::FilterType::CatmullRom,
-    )
-}
-
-pub fn resize8(img: &DynamicImage, width: Option<u32>, height: Option<u32>) -> DynamicImage {
-    let (w, h) = find_best_fit(img, width, height);
-    img.resize_exact(
-        w * SUBPIXEL64_COLUMNS,
-        (2 * h - img.height() % 2) * SUBPIXEL64_COLUMNS,
-        image::imageops::FilterType::Triangle,
     )
 }
 

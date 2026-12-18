@@ -1,128 +1,102 @@
-use crate::printer::block::maskers::{CharMasker, Masker};
-use crate::printer::block::{CHECKERBOARD_BACKGROUND_DARK, CHECKERBOARD_BACKGROUND_LIGHT};
+use super::maskers::GLYPHS;
+use super::{pixel_rgb, terminal_color};
 use crate::Config;
-use image::ColorType::Rgba8;
-use image::{GenericImage, ImageBuffer, Pixel, Rgba, RgbaImage, SubImage};
+use image::{Rgba, RgbaImage};
+use std::sync::OnceLock;
 use termcolor::Color;
 
-pub const SUBPIXEL64_ROWS: u32 = 16;
-pub const SUBPIXEL64_COLUMNS: u32 = 8;
+// All palette boundaries fall on eighths of the cell, so eight samples per axis
+// represent every mask exactly.
+pub(super) const SUBPIXEL_ROWS: u32 = 8;
+pub(super) const SUBPIXEL_COLUMNS: u32 = 8;
+const SAMPLE_COUNT: usize = (SUBPIXEL_ROWS * SUBPIXEL_COLUMNS) as usize;
 
-pub struct Mask {
-    pub char: char,
-    pub mask: [[bool; SUBPIXEL64_COLUMNS as usize]; SUBPIXEL64_ROWS as usize],
+/// A glyph's foreground and background positions in the cell's row-major sample array.
+struct Mask {
+    character: char,
+    foreground: Vec<usize>,
+    background: Vec<usize>,
 }
 
-impl Mask {
-    pub fn new(masker: CharMasker) -> Mask {
-        let mut mask = [[false; SUBPIXEL64_COLUMNS as usize]; SUBPIXEL64_ROWS as usize];
-        for row in 0..SUBPIXEL64_ROWS as usize {
-            for column in 0..SUBPIXEL64_COLUMNS as usize {
-                let m = masker.mask(row, column);
-                mask[row][column] = m;
-            }
-        }
-        Mask {
-            char: masker.0,
-            mask,
-        }
-    }
+/// Build the glyph masks once. The sample positions depend only on the glyph shape,
+/// so they can be reused across cells, images, and animation frames.
+fn all_masks() -> &'static [Mask] {
+    static MASKS: OnceLock<Vec<Mask>> = OnceLock::new();
+    MASKS.get_or_init(|| {
+        GLYPHS
+            .iter()
+            .filter_map(|(character, shape)| {
+                let (foreground, background): (Vec<_>, Vec<_>) =
+                    (0..SAMPLE_COUNT).partition(|&index| {
+                        let columns = SUBPIXEL_COLUMNS as usize;
+                        shape.covers(index / columns, index % columns)
+                    });
+                // Fitting two colors requires at least one sample in each group.
+                if foreground.is_empty() || background.is_empty() {
+                    return None;
+                }
+                Some(Mask {
+                    character: *character,
+                    foreground,
+                    background,
+                })
+            })
+            .collect()
+    })
 }
 
-pub fn get_mask_for_char(mask_char: char) -> Mask {
-    Mask::new(CharMasker(mask_char))
-}
-
-pub fn get_all_masks() -> Vec<Mask> {
-    // ALL_BLOCK_ELEMENTS
-    //    "▁▂▃▄▅▆▇▉▊▋▌▍▎▏▖▗▘▚▝" "◢◣"
-    "▁▂▃▄▅▆▇▉▊▋▌▍▎▏▖▗▘▚▝🭇🭈🭉🭊🭋🭆🭑🭀🬿🬾🬽🬼🭢🭣🭤🭥🭦🭧🭜🭛🭚🭙🭘🭗"
-        // "▁▂▃▄▅▆▇█"
-        .chars()
-        .map(|c| CharMasker(c))
-        .map(|cm| Mask::new(cm))
-        .collect()
-}
-pub fn choose_mask_and_colors<'a>(
-    masks: &'a Vec<Mask>,
-    offset: (u32, u32),
+/// Find the glyph and two colors that best approximate one complete 8×8 cell.
+/// The offsets locate the cell's top-left sample in the resized image. If no mask
+/// can be drawn with two opaque colors, the caller falls back to half blocks.
+pub(super) fn choose_mask_and_colors(
     img: &RgbaImage,
+    x_offset: u32,
+    y_offset: u32,
     config: &Config,
-) -> Option<(&'a Mask, Option<Color>, Option<Color>)> {
-    let mut selected = None;
-    let mut selected_score = -1.0;
-    for mask in masks.iter() {
-        if let Some((score, Some(c1), Some(c2))) = get_mask_colors(img, config, offset, &mask) {
-            assert!(score >= 0.);
-            // println!("Score for mask {}: {}", &mask.char, score);
-            if selected_score < 0. || score < selected_score {
-                selected = Some((mask, Some(c1), Some(c2)));
-                selected_score = score;
-            }
-        }
-    }
-    selected
-}
-
-fn as_f64_col(col: Rgba<u8>) -> Rgba<f64> {
-    Rgba([col[0] as f64, col[1] as f64, col[2] as f64, col[3] as f64])
-}
-
-/// Returns an error amount, and the fg and bg colors
-/// error >= 0
-pub fn get_mask_colors(
-    img: &RgbaImage,
-    config: &Config,
-    (x_offset, y_offset): (u32, u32),
-    mask: &Mask,
-) -> Option<(f64, Option<Color>, Option<Color>)> {
-    let mut fg_colors = vec![];
-    let mut bg_colors = vec![];
-    let (width, height) = img.dimensions();
-    for row in 0..SUBPIXEL64_ROWS {
-        for column in 0..SUBPIXEL64_COLUMNS {
-            let x = column + x_offset;
-            let y = row + y_offset;
-            if x >= width {
-                continue;
-            }
-            if y >= height {
-                continue;
-            }
-            let mut col = *img.get_pixel(x, y);
-            if col[3] == 0 && !config.transparent {
-                let t = if (x / SUBPIXEL64_COLUMNS) % 2 == (y / SUBPIXEL64_COLUMNS) % 2 {
-                    CHECKERBOARD_BACKGROUND_DARK
-                } else {
-                    CHECKERBOARD_BACKGROUND_LIGHT
-                };
-                col = Rgba([t.0, t.1, t.2, 255]);
-            }
-            if mask.mask[row as usize][column as usize] {
-                fg_colors.push(col);
-            } else {
-                bg_colors.push(col);
-            }
-        }
-    }
-    let error = color_stdev(&fg_colors) + color_stdev(&bg_colors);
-    let fg_avg = color_avg(&fg_colors);
-    let bg_avg = color_avg(&bg_colors);
-    let map_a = |c: Rgba<u8>| {
-        if c[3] < 128 {
-            // Some(Color::Red)
-            None
+) -> Option<(char, Color, Color)> {
+    // Read the cell once so every candidate can reuse the same samples.
+    let samples: [Rgba<u8>; SAMPLE_COUNT] = std::array::from_fn(|index| {
+        let x = x_offset + index as u32 % SUBPIXEL_COLUMNS;
+        let y = y_offset + index as u32 / SUBPIXEL_COLUMNS;
+        let pixel = img.get_pixel(x, y);
+        if config.transparent {
+            *pixel
         } else {
-            Some(Color::Rgb(c[0], c[1], c[2]))
+            // Use the same checkerboard coordinates as the half-block renderer.
+            let (r, g, b) = pixel_rgb(y / (SUBPIXEL_ROWS / 2), x / SUBPIXEL_COLUMNS, pixel, config);
+            Rgba([r, g, b, 255])
         }
-    };
-    Some((
-        error,
-        Some(fg_avg).and_then(map_a),
-        Some(bg_avg).and_then(map_a),
-    ))
+    });
+
+    let mut best = None;
+    let mut best_score = f64::INFINITY;
+    for mask in all_masks() {
+        let foreground = color_avg(&samples, &mask.foreground);
+        let background = color_avg(&samples, &mask.background);
+        // Half blocks handle cells that need a transparent foreground or background.
+        if foreground[3] < 128 || background[3] < 128 {
+            continue;
+        }
+        let score = color_error(&samples, &mask.foreground, &foreground)
+            + color_error(&samples, &mask.background, &background);
+        if score < best_score {
+            best = Some((mask.character, foreground, background));
+            best_score = score;
+            // No later glyph can improve on a perfect match.
+            if score == 0. {
+                break;
+            }
+        }
+    }
+
+    let (character, foreground, background) = best?;
+    let color = |pixel: Rgba<u8>| terminal_color((pixel[0], pixel[1], pixel[2]), config.truecolor);
+    Some((character, color(foreground), color(background)))
 }
 
+/// Measure the difference between a sample and its group's average.
+/// RGB matters less when either color is transparent, but differences in opacity
+/// still count toward the error.
 fn color_dist(c1: &Rgba<u8>, c2: &Rgba<u8>) -> f64 {
     let r = c1[0] as f64 - c2[0] as f64;
     let g = c1[1] as f64 - c2[1] as f64;
@@ -132,19 +106,21 @@ fn color_dist(c1: &Rgba<u8>, c2: &Rgba<u8>) -> f64 {
     (r * r / 255. + g * g / 255. + b * b / 255.) * aa + a * a * 3.
 }
 
-fn color_avg(colors: &Vec<Rgba<u8>>) -> Rgba<u8> {
-    // if colors.len() == 0 { return Rgba([0, 0, 0, 255]); }
+/// Find the single color that represents one side of the glyph. The cached indices
+/// let us average just that group's samples without copying them into another list.
+fn color_avg(samples: &[Rgba<u8>], indices: &[usize]) -> Rgba<u8> {
     let mut r = 0;
     let mut g = 0;
     let mut b = 0;
     let mut a = 0;
-    for c in colors {
+    for &index in indices {
+        let c = samples[index];
         r += c[0] as u32;
         g += c[1] as u32;
         b += c[2] as u32;
         a += c[3] as u32;
     }
-    let len = colors.len() as u32;
+    let len = indices.len() as u32;
     Rgba([
         (r / len) as u8,
         (g / len) as u8,
@@ -153,84 +129,54 @@ fn color_avg(colors: &Vec<Rgba<u8>>) -> Rgba<u8> {
     ])
 }
 
-fn color_median(colors: &Vec<Rgba<u8>>) -> Rgba<u8> {
-    if colors.len() == 0 {
-        return Rgba([0, 0, 0, 0]);
-    }
-    // get average
-    let avg_color = color_avg(colors);
-    // sort them by distance to average
-    let mut sorted = colors.clone();
-    sorted.sort_by(|a, b| {
-        color_dist(a, &avg_color)
-            .partial_cmp(&color_dist(b, &avg_color))
-            .unwrap()
-    });
-    // pick closest one
-    sorted[0]
-}
-
-fn color_stdev_with_avg(colors: &Vec<Rgba<u8>>, avg: &Rgba<u8>) -> f64 {
-    colors.iter().map(|c| color_dist(c, avg)).sum::<f64>() / colors.len() as f64
-}
-fn color_stdev(colors: &Vec<Rgba<u8>>) -> f64 {
-    if colors.len() == 0 {
-        return 0.;
-    }
-    let avg = color_avg(colors);
-    let stdev = color_stdev_with_avg(colors, &avg);
-    stdev * stdev
-}
-
-fn colors_by_count(colors: &Vec<Rgba<u8>>) -> Vec<Rgba<u8>> {
-    // sort the colors by the number of times they occur
-    let mut counts = std::collections::HashMap::new();
-    for c in colors {
-        *counts.entry(c).or_insert(0) += 1;
-    }
-    let mut new_colors = colors.clone();
-    new_colors.sort_by_key(|c| -counts[c]);
-    new_colors
+/// Score how much detail is lost when one color replaces a glyph's foreground or
+/// background samples. Taking the mean lets small and large groups contribute on
+/// the same scale; squaring it penalizes groups that fit especially poorly.
+fn color_error(samples: &[Rgba<u8>], indices: &[usize], average: &Rgba<u8>) -> f64 {
+    let mean_distance = indices
+        .iter()
+        .map(|&index| color_dist(&samples[index], average))
+        .sum::<f64>()
+        / indices.len() as f64;
+    mean_distance * mean_distance
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::printer::block::masks::{
-        choose_mask_and_colors, get_all_masks, get_mask_colors, get_mask_for_char,
-    };
-    use crate::Config;
+    use super::*;
 
     #[test]
-    fn sub_img_tests() {
-        let make_conf = |width, height| Config {
-            x: 0,
-            y: 0,
-            width: Some(width),
-            height: Some(height),
+    fn renders_a_single_sample_row_as_a_lower_eighth_block() {
+        let foreground = Rgba([255, 0, 0, 255]);
+        let background = Rgba([0, 0, 255, 255]);
+        let img = RgbaImage::from_fn(8, 8, |_, y| if y == 7 { foreground } else { background });
+        let config = Config {
+            truecolor: true,
             ..Default::default()
         };
-        let rgbimg = image::open("smiley.png").unwrap().to_rgba8();
-        let mask = get_mask_for_char('▄');
-        let config = make_conf(8, 16);
-        let (score, fg, bg) = get_mask_colors(&rgbimg, &config, (0, 0), &mask).unwrap();
-        println!("Score: {}", score);
-        println!("Colors: {:?} and {:?}", fg, bg);
+        assert_eq!(
+            choose_mask_and_colors(&img, 0, 0, &config),
+            Some(('▁', Color::Rgb(255, 0, 0), Color::Rgb(0, 0, 255)))
+        );
     }
 
     #[test]
-    fn choose_mask_test() {
-        let make_conf = |width, height| Config {
-            x: 0,
-            y: 0,
-            width: Some(width),
-            height: Some(height),
+    fn chooses_quadrants_and_respects_the_terminal_palette() {
+        let img = RgbaImage::from_fn(SUBPIXEL_COLUMNS, SUBPIXEL_ROWS, |x, y| {
+            if (x < SUBPIXEL_COLUMNS / 2) == (y < SUBPIXEL_ROWS / 2) {
+                Rgba([255, 0, 0, 255])
+            } else {
+                Rgba([0, 0, 255, 255])
+            }
+        });
+        let config = Config {
+            truecolor: false,
             ..Default::default()
         };
-        let rgbimg = image::open("smiley.png").unwrap().to_rgba8();
-        let config = make_conf(8, 16);
-        let mask_cache = get_all_masks();
-        let (mask, fg, bg) = choose_mask_and_colors(&mask_cache, (0, 0), &rgbimg, &config).unwrap();
-        println!("Mask: {}", mask.char);
-        println!("Colors: {:?} and {:?}", fg, bg);
+        let (character, foreground, background) =
+            choose_mask_and_colors(&img, 0, 0, &config).unwrap();
+        assert_eq!(character, '▚');
+        assert!(matches!(foreground, Color::Ansi256(_)));
+        assert!(matches!(background, Color::Ansi256(_)));
     }
 }
