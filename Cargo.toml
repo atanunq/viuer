@@ -1,6 +1,6 @@
 [package]
 name = "viuer"
-version = "0.9.1"
+version = "0.14.0"
 authors = ["Atanas Yankov <atanas.yankov98@gmail.com>"]
 edition = "2021"
 description = "Display images in the terminal"
@@ -11,26 +11,46 @@ license = "MIT"
 categories = ["command-line-interface"]
 keywords = ["terminal", "image"]
 exclude = [".github"]
+rust-version = "1.80"
+
+resolver = "2"
 
 [dependencies]
 ansi_colours = "1"
-base64 = "0.22"
-console = { version = "0.15", default-features = false }
-crossterm = { version = "0.28", default-features = false }
+base64 = "0.23"
+console = { version = "0.16", default-features = false, features = ["std"] }
+crossterm = { version = "0.29", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png"] }
-lazy_static = "1.5"
 tempfile = "3"
 termcolor = "1"
-sixel-rs = { version = "0.3", optional = true}
+icy_sixel = { version = "0.7", optional = true }
 
 [target.'cfg(windows)'.dependencies]
-crossterm = { version = "0.28", default-features = false, features = ["windows"]}
+crossterm = { version = "0.29", default-features = false, features = [
+    "windows",
+] }
+
 
 [features]
-default = []
-sixel = ["sixel-rs"]
-print-file = ["image/default-formats"] # Hide file printing behind a flag because it adds heavy dependencies.
-
+default = ["icy_sixel"]
+sixel = ["icy_sixel"]
+icy_sixel = ["dep:icy_sixel"]
+# Enable the decoders without pulling in the AVIF encoder from image/default-formats to avoid unnecessary dependencies.
+print-file = [
+    "image/bmp",
+    "image/exr",
+    "image/ff",
+    "image/gif",
+    "image/hdr",
+    "image/ico",
+    "image/jpeg",
+    "image/png",
+    "image/pnm",
+    "image/qoi",
+    "image/tga",
+    "image/tiff",
+    "image/webp",
+]
 
 [package.metadata.docs.rs]
 # Show all methods in the documentation, even the non-default ones.

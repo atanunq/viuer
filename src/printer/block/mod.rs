@@ -2,7 +2,7 @@ mod maskers;
 pub(crate) mod masks;
 
 use crate::error::ViuResult;
-use crate::printer::{adjust_offset, Printer};
+use crate::printer::{adjust_offset, Printer, ReadKey};
 use crate::Config;
 
 use ansi_colours::ansi256_from_rgb;
@@ -10,10 +10,11 @@ use image::{DynamicImage, GenericImage, GenericImageView, ImageBuffer, Rgba};
 use std::io::Write;
 use termcolor::{BufferedStandardStream, Color, ColorChoice, ColorSpec, WriteColor};
 
+use crate::printer::block::masks::{
+    choose_mask_and_colors, get_all_masks, SUBPIXEL64_COLUMNS, SUBPIXEL64_ROWS,
+};
 use crossterm::cursor::MoveRight;
 use crossterm::execute;
-use crate::printer::block::masks::{choose_mask_and_colors, get_all_masks, SUBPIXEL64_COLUMNS, SUBPIXEL64_ROWS};
-
 
 const UPPER_HALF_BLOCK: &str = "\u{2580}";
 const UPPER_HALF_BLOCK_CHAR: char = '\u{2580}';
@@ -23,11 +24,13 @@ const LOWER_HALF_BLOCK_CHAR: char = '\u{2584}';
 const CHECKERBOARD_BACKGROUND_LIGHT: (u8, u8, u8) = (153, 153, 153);
 const CHECKERBOARD_BACKGROUND_DARK: (u8, u8, u8) = (102, 102, 102);
 
+#[derive(Debug)]
 pub struct BlockPrinter;
 
 impl Printer for BlockPrinter {
     fn print(
         &self,
+        _stdin: &impl ReadKey,
         // TODO: The provided object is not used because termcolor needs an implementation of the WriteColor trait
         _stdout: &mut impl Write,
         img: &DynamicImage,
@@ -45,9 +48,8 @@ impl Printer for BlockPrinter {
 fn print_with_add_blocks(
     stdout: &mut impl WriteColor,
     img: &DynamicImage,
-    config: &Config
+    config: &Config,
 ) -> ViuResult<(u32, u32)> {
-
     // resize the image so that it fits in the constraints, if any
     let img8 = super::resize8(img, config.width, config.height);
     let (s_width, s_height) = img8.dimensions();
@@ -66,18 +68,20 @@ fn print_with_add_blocks(
     let img1_buffer = img1.to_rgba8();
     let img8_buffer = img8.to_rgba8();
 
-    let get_color = |(row,col,color)| if is_pixel_transparent((row,col,color)) {
-        if config.transparent {
-            None
+    let get_color = |(row, col, color)| {
+        if is_pixel_transparent((row, col, color)) {
+            if config.transparent {
+                None
+            } else {
+                Some(transparency_color(row, col, config.truecolor))
+            }
         } else {
-            Some(transparency_color(row, col, config.truecolor))
+            Some(if config.truecolor {
+                Color::Rgb(color[0], color[1], color[2])
+            } else {
+                Color::Ansi256(ansi256_from_rgb((color[0], color[1], color[2])))
+            })
         }
-    } else {
-        Some(if config.truecolor {
-            Color::Rgb(color[0], color[1], color[2])
-        } else {
-            Color::Ansi256(ansi256_from_rgb((color[0], color[1], color[2])))
-        })
     };
     let mask_cache = get_all_masks();
 
@@ -89,7 +93,12 @@ fn print_with_add_blocks(
         for x in 0..width {
             let mut write_default = true;
             if !is_last_row {
-                if let Some((mask, fg_col, bg_col)) = choose_mask_and_colors(&mask_cache, (x * SUBPIXEL64_COLUMNS, y * SUBPIXEL64_COLUMNS), &img8_buffer, config) {
+                if let Some((mask, fg_col, bg_col)) = choose_mask_and_colors(
+                    &mask_cache,
+                    (x * SUBPIXEL64_COLUMNS, y * SUBPIXEL64_COLUMNS),
+                    &img8_buffer,
+                    config,
+                ) {
                     let mut colorspec = ColorSpec::new();
                     match (fg_col, bg_col) {
                         (None, Some(bg)) => {
@@ -329,7 +338,6 @@ fn color_from_pixel(row: u32, pixel: (u32, u32, &Rgba<u8>), config: &Config) -> 
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
     use super::*;
     use termcolor::{Ansi, Color};
     // Note: truecolor is not supported in CI. Hence, it should be disabled when writing the tests
@@ -475,24 +483,30 @@ mod tests {
         assert_eq!(std::str::from_utf8(buf.get_ref()).unwrap(), "\x1b[1C");
     }
 
-    // test print the smiley
-    // cargo test --color=always --package viuer --lib printer::block::tests --no-fail-fast
     #[test]
     fn test_write_img() {
         let make_conf = |x, y, width, height, sub_blocks: bool, t: bool| Config {
-            x, y, sub_blocks, transparent: t,
-            width: Some(width), height: Some(height),
+            x,
+            y,
+            sub_blocks,
+            transparent: t,
+            width: Some(width),
+            height: Some(height),
             ..Default::default()
         };
         let height = 30;
         let width = 2 * height;
         let a_conf = make_conf(0, 0, width, height, false, false);
         let b_conf = make_conf(width as u16, 0, width, height, true, false);
-        let img = image::ImageReader::open("pancake.png").unwrap()
-            .with_guessed_format().unwrap()
-            .decode().unwrap();
-        let mut stream = BufferedStandardStream::stdout(ColorChoice::Always);
-        BlockPrinter.print(&mut stream, &img, &a_conf).expect("Image printing failed.");
-        BlockPrinter.print(&mut stream, &img, &b_conf).expect("Image printing failed.");
+        let img = image::open("smiley.png").unwrap();
+        let mut stream = Ansi::new(Vec::new());
+        assert_eq!(
+            print_to_writecolor(&mut stream, &img, &a_conf).unwrap(),
+            (width, height)
+        );
+        assert_eq!(
+            print_with_add_blocks(&mut stream, &img, &b_conf).unwrap(),
+            (width, height)
+        );
     }
 }

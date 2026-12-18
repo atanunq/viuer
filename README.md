@@ -6,14 +6,16 @@ Display images in the terminal with ease.
 
 `viuer` is a Rust library that makes it easy to show images in the terminal.
 It has a straightforward interface and is configured through a single struct.
-The default printing method is through lower half blocks (`▄` or `\u2585`).
-However some custom graphics protocols are supported. They result in full
-resolution images being displayed in specific environments:
+By default, `viuer` detects which graphics protocols the terminal supports and
+tries them in this order:
 
-- [Kitty](https://sw.kovidgoyal.net/kitty/graphics-protocol.html)
-- [iTerm](https://iterm2.com/documentation-images.html)
-- [Sixel](https://github.com/saitoha/libsixel) (behind the `sixel`
-  feature gate)
+1. Sixel graphics via the pure-Rust `icy_sixel` backend (enabled by default;
+   the legacy `sixel` feature aliases `icy_sixel`)
+2. [iTerm](https://iterm2.com/documentation-images.html)
+3. [Kitty](https://sw.kovidgoyal.net/kitty/graphics-protocol.html)
+
+If none are available, it falls back to Unicode half blocks (▄ and ▀).
+Set `Config::protocol` to choose the output explicitly.
 
 For a demo of the library's usage and example screenshots, see
 [`viu`](https://github.com/atanunq/viu?tab=readme-ov-file#examples).
@@ -37,6 +39,7 @@ print(&img, &conf).expect("Image printing failed.");
 ```
 
 And with the `print-file` feature, `viuer` can work with files, too:
+
 ```rust
 use viuer::{print_from_file, Config};
 
@@ -48,7 +51,6 @@ let conf = Config {
 };
 
 // Display `img.jpg` with dimensions 80×25 in terminal cells.
-// The image resolution will be 80×50 because each cell contains two pixels.
 print_from_file("img.jpg", &conf).expect("Image printing failed.");
 ```
 

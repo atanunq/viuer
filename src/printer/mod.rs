@@ -3,6 +3,7 @@ use crate::error::{ViuError, ViuResult};
 use crate::utils::terminal_size;
 use crossterm::cursor::{MoveRight, MoveTo, MoveToPreviousLine};
 use crossterm::execute;
+use crossterm::terminal::{window_size, WindowSize};
 use image::{DynamicImage, GenericImageView};
 use std::io::Write;
 
@@ -10,26 +11,40 @@ use std::io::Write;
 use std::path::Path;
 
 mod block;
+use block::masks::SUBPIXEL64_COLUMNS;
 pub use block::BlockPrinter;
 
 mod kitty;
 pub use kitty::{get_kitty_support, KittyPrinter, KittySupport};
 
-#[cfg(feature = "sixel")]
-mod sixel;
-#[cfg(feature = "sixel")]
-pub use self::sixel::{is_sixel_supported, SixelPrinter};
+#[cfg(feature = "icy_sixel")]
+mod icy_sixel;
+#[cfg(feature = "icy_sixel")]
+pub use self::icy_sixel::IcySixelPrinter;
+
+#[cfg(feature = "icy_sixel")]
+mod sixel_util;
+#[cfg(feature = "icy_sixel")]
+pub use self::sixel_util::is_sixel_supported;
 
 mod iterm;
+
+pub(crate) mod read_key;
+
 pub use iterm::iTermPrinter;
 pub use iterm::is_iterm_supported;
-use crate::printer::block::masks::{SUBPIXEL64_COLUMNS};
+#[cfg(test)]
+use read_key::test_utils::TestKeys;
+use read_key::ReadKey;
 
 pub trait Printer {
     // Print the given image in the terminal while respecting the options in the config struct.
     // Return the dimensions of the printed image in **terminal cells**.
     fn print(
         &self,
+        // Terminal input which may be used to query for supported capabilities.
+        stdin: &impl ReadKey,
+        // Terminal output where the Printer should emit the image.
         stdout: &mut impl Write,
         img: &DynamicImage,
         config: &Config,
@@ -38,6 +53,7 @@ pub trait Printer {
     #[cfg(feature = "print-file")]
     fn print_from_file<P: AsRef<Path>>(
         &self,
+        stdin: &impl ReadKey,
         stdout: &mut impl Write,
         filename: P,
         config: &Config,
@@ -45,48 +61,55 @@ pub trait Printer {
         let img = image::ImageReader::open(filename)?
             .with_guessed_format()?
             .decode()?;
-        self.print(stdout, &img, config)
+        self.print(stdin, stdout, &img, config)
     }
 }
 
-#[allow(non_camel_case_types)]
-pub enum PrinterType {
-    Block,
+/// The protocol used to display an image in the terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    /// Colored Unicode half blocks.
+    Blocks,
+    /// Kitty graphics protocol.
     Kitty,
-    iTerm,
-    #[cfg(feature = "sixel")]
+    /// iTerm inline images protocol.
+    ITerm,
+    /// Sixel graphics, available with the `icy_sixel` feature.
+    #[cfg(feature = "icy_sixel")]
     Sixel,
 }
 
-impl Printer for PrinterType {
+impl Printer for Protocol {
     fn print(
         &self,
+        stdin: &impl ReadKey,
         stdout: &mut impl Write,
         img: &DynamicImage,
         config: &Config,
     ) -> ViuResult<(u32, u32)> {
         match self {
-            PrinterType::Block => BlockPrinter.print(stdout, img, config),
-            PrinterType::Kitty => KittyPrinter.print(stdout, img, config),
-            PrinterType::iTerm => iTermPrinter.print(stdout, img, config),
-            #[cfg(feature = "sixel")]
-            PrinterType::Sixel => SixelPrinter.print(stdout, img, config),
+            Protocol::Blocks => BlockPrinter.print(stdin, stdout, img, config),
+            Protocol::Kitty => KittyPrinter.print(stdin, stdout, img, config),
+            Protocol::ITerm => iTermPrinter.print(stdin, stdout, img, config),
+            #[cfg(feature = "icy_sixel")]
+            Protocol::Sixel => IcySixelPrinter.print(stdin, stdout, img, config),
         }
     }
 
     #[cfg(feature = "print-file")]
     fn print_from_file<P: AsRef<Path>>(
         &self,
+        stdin: &impl ReadKey,
         stdout: &mut impl Write,
         filename: P,
         config: &Config,
     ) -> ViuResult<(u32, u32)> {
         match self {
-            PrinterType::Block => BlockPrinter.print_from_file(stdout, filename, config),
-            PrinterType::Kitty => KittyPrinter.print_from_file(stdout, filename, config),
-            PrinterType::iTerm => iTermPrinter.print_from_file(stdout, filename, config),
-            #[cfg(feature = "sixel")]
-            PrinterType::Sixel => SixelPrinter.print_from_file(stdout, filename, config),
+            Protocol::Blocks => BlockPrinter.print_from_file(stdin, stdout, filename, config),
+            Protocol::Kitty => KittyPrinter.print_from_file(stdin, stdout, filename, config),
+            Protocol::ITerm => iTermPrinter.print_from_file(stdin, stdout, filename, config),
+            #[cfg(feature = "icy_sixel")]
+            Protocol::Sixel => IcySixelPrinter.print_from_file(stdin, stdout, filename, config),
         }
     }
 }
@@ -109,9 +132,9 @@ pub fn resize(img: &DynamicImage, width: Option<u32>, height: Option<u32>) -> Dy
 pub fn resize8(img: &DynamicImage, width: Option<u32>, height: Option<u32>) -> DynamicImage {
     let (w, h) = find_best_fit(img, width, height);
     img.resize_exact(
-        w * SUBPIXEL64_COLUMNS as u32,
-        (2 * h - img.height() % 2) * SUBPIXEL64_COLUMNS as u32,
-        image::imageops::FilterType::Triangle
+        w * SUBPIXEL64_COLUMNS,
+        (2 * h - img.height() % 2) * SUBPIXEL64_COLUMNS,
+        image::imageops::FilterType::Triangle,
     )
 }
 
@@ -122,22 +145,64 @@ pub fn resize8(img: &DynamicImage, width: Option<u32>, height: Option<u32>) -> D
 /// - If both are None, the image will be resized to fit in the terminal. Aspect ratio is preserved.
 /// - If only one is provided and the other is None, it will fit the image in the provided boundary. Aspect ratio is preserved.
 /// - If both are provided, the image will be resized to match the new size. Aspect ratio is **not** preserved.
-///
-/// Example:
-/// Use None for both dimensions to use terminal size (80x24) instead.
-/// The image ratio is 2:1, the terminal can be split into 80x46 squares.
-/// The best fit would be to use the whole width (80) and 40 vertical squares,
-/// which is equivalent to 20 terminal cells.
-///
-/// let img = image::DynamicImage::ImageRgba8(image::RgbaImage::new(160, 80));
-/// let (w, h) = find_best_fit(&img, None, None);
-/// assert_eq!(w, 80);
-/// assert_eq!(h, 20);
-//TODO: it might make more sense to change signiture from img to (width, height)
 fn find_best_fit(img: &DynamicImage, width: Option<u32>, height: Option<u32>) -> (u32, u32) {
+    if let (Some(w), Some(h)) = (width, height) {
+        return (w, h);
+    }
+
+    // Keep unit tests independent of the terminal that runs them.
+    let window = if cfg!(test) {
+        None
+    } else {
+        window_size()
+            .ok()
+            .filter(|size| size.columns > 0 && size.rows > 0 && size.width > 0 && size.height > 0)
+    };
+    match window {
+        Some(window) => fit_to_window(img, width, height, &window),
+        None => fit_without_cell_dimensions(img, width, height),
+    }
+}
+
+fn fit_to_window(
+    img: &DynamicImage,
+    width: Option<u32>,
+    height: Option<u32>,
+    window: &WindowSize,
+) -> (u32, u32) {
+    let columns = u32::from(window.columns);
+    let (max_width, max_height) = match (width, height) {
+        (Some(w), Some(h)) => return (w, h),
+        // Pass explicit widths through even if a terminal may scale them down.
+        (Some(w), None) => (w, u32::MAX),
+        (None, Some(h)) => (columns, h),
+        // Leave one row for the next prompt when fitting to the window.
+        (None, None) => (columns, u32::from((window.rows - 1).max(1))),
+    };
+
+    // The size in cells must account for the actual shape of each cell.
+    let cell_width = f64::from(window.width) / f64::from(window.columns);
+    let cell_height = f64::from(window.height) / f64::from(window.rows);
+    let rows_per_column =
+        f64::from(img.height()) * cell_width / (f64::from(img.width()) * cell_height);
+    let width_limit = f64::from(max_width.min(img.width()));
+    let width = width_limit.min(f64::from(max_height) / rows_per_column);
+    let height = width * rows_per_column;
+
+    (
+        width.ceil() as u32,
+        (height.ceil() as u32).max(1).min(max_height),
+    )
+}
+
+// When pixel dimensions are unavailable, fall back to cells twice as tall as they are wide.
+fn fit_without_cell_dimensions(
+    img: &DynamicImage,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> (u32, u32) {
     let (img_width, img_height) = img.dimensions();
 
-    // Match user's width and height preferences
     match (width, height) {
         (None, None) => {
             let (term_w, term_h) = terminal_size();
@@ -149,11 +214,8 @@ fn find_best_fit(img: &DynamicImage, width: Option<u32>, height: Option<u32>) ->
             let h = if h == term_h as u32 { h - 1 } else { h };
             (w, h)
         }
-        // Either width or height is specified, will fit and preserve aspect ratio.
         (Some(w), None) => fit_dimensions(img_width, img_height, w, img_height),
         (None, Some(h)) => fit_dimensions(img_width, img_height, img_width, h),
-
-        // Both width and height are specified, will resize to match exactly
         (Some(w), Some(h)) => (w, h),
     }
 }
@@ -322,6 +384,37 @@ mod tests {
     }
 
     // Best fit tests
+
+    #[test]
+    fn fit_uses_reported_cell_proportions() {
+        let img = DynamicImage::new_rgba8(320, 160);
+        let window = WindowSize {
+            columns: 80,
+            rows: 25,
+            width: 1120,
+            height: 850,
+        };
+        assert_eq!(fit_to_window(&img, None, None, &window), (80, 17));
+        assert_eq!(fit_without_cell_dimensions(&img, None, None), (80, 20));
+        assert_eq!(fit_to_window(&img, Some(40), None, &window), (40, 9));
+        assert_eq!(fit_to_window(&img, Some(120), None, &window), (120, 25));
+        assert_eq!(fit_to_window(&img, None, Some(10), &window), (49, 10));
+
+        let wide = DynamicImage::new_rgba8(320, 80);
+        assert_eq!(fit_to_window(&wide, None, Some(10), &window), (80, 9));
+    }
+
+    #[test]
+    fn fit_uses_full_width_for_bfa_aspect_ratio_in_wide_window() {
+        let img = DynamicImage::new_rgba8(256, 144);
+        let window = WindowSize {
+            columns: 156,
+            rows: 40,
+            width: 2184,
+            height: 1360,
+        };
+        assert_eq!(fit_to_window(&img, None, None, &window), (156, 37));
+    }
 
     #[test]
     fn find_best_fit_none() {
