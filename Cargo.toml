@@ -52,7 +52,10 @@ print-file = [
     "image/tiff",
     "image/webp",
 ]
-print-file-svg = ["print-file", "resvg"] # Hide SVG support behind a flag because it requires an additional resvg dependency.
+print-file-svg = [
+    "print-file",
+    "resvg",
+] # Hide SVG support behind a flag because it requires an additional resvg dependency.
 
 [package.metadata.docs.rs]
 # Show all methods in the documentation, even the non-default ones.

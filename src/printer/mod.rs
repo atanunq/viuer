@@ -58,18 +58,9 @@ pub trait Printer {
         filename: P,
         config: &Config,
     ) -> ViuResult<(u32, u32)> {
-        let extension = filename
-            .as_ref()
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default();
-        let img = match extension {
-            #[cfg(feature = "print-file-svg")]
-            "svg" => try_load_svg_image(filename, config)?,
-            _ => image::ImageReader::open(filename)?
-                .with_guessed_format()?
-                .decode()?,
-        };
+        let img = image::ImageReader::open(filename)?
+            .with_guessed_format()?
+            .decode()?;
         self.print(stdin, stdout, &img, config)
     }
 }
@@ -117,6 +108,17 @@ impl Printer for Protocol {
         filename: P,
         config: &Config,
     ) -> ViuResult<(u32, u32)> {
+        // Rasterize SVG before dispatch so iTerm's native file path only receives raster files.
+        #[cfg(feature = "print-file-svg")]
+        if filename
+            .as_ref()
+            .extension()
+            .is_some_and(|ext| ext == "svg")
+        {
+            let img = try_load_svg_image(filename, config)?;
+            return self.print(stdin, stdout, &img, config);
+        }
+
         match self {
             Protocol::Blocks => BlockPrinter.print_from_file(stdin, stdout, filename, config),
             Protocol::SubBlocks => SubBlockPrinter.print_from_file(stdin, stdout, filename, config),
@@ -377,6 +379,43 @@ fn try_load_svg_image<P: AsRef<Path>>(filename: P, config: &Config) -> ViuResult
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "print-file-svg")]
+    #[test]
+    fn svg_file_rasterizes_at_configured_resolution() {
+        let mut svg = tempfile::Builder::new().suffix(".svg").tempfile().unwrap();
+        svg.write_all(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 4">
+                  <rect width="4" height="4" fill="red"/>
+                </svg>"#,
+        )
+        .unwrap();
+        let config = Config {
+            width: Some(4),
+            height: Some(1),
+            svg_pixels_per_cell: 3,
+            ..Default::default()
+        };
+
+        let pixels = try_load_svg_image(svg.path(), &config)
+            .unwrap()
+            .into_rgba8();
+
+        assert_eq!(pixels.dimensions(), (12, 6));
+        assert_eq!(pixels.get_pixel(3, 3).0, [255, 0, 0, 255]);
+        assert_eq!(pixels.get_pixel(9, 3).0, [0, 0, 0, 0]);
+    }
+
+    #[cfg(feature = "print-file-svg")]
+    #[test]
+    fn malformed_svg_returns_processing_error() {
+        let mut svg = tempfile::Builder::new().suffix(".svg").tempfile().unwrap();
+        svg.write_all(b"<svg").unwrap();
+
+        let error = try_load_svg_image(svg.path(), &Config::default()).unwrap_err();
+
+        assert!(matches!(error, ViuError::SVGProcessingError(_)));
+    }
 
     fn test_adjust_offset_output(config: &Config, str: &str) {
         let mut vec = Vec::new();
