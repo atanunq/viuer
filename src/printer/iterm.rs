@@ -23,6 +23,14 @@ pub fn is_iterm_supported() -> bool {
     *ITERM_SUPPORT
 }
 
+// The Kitty cursor workaround is specific to iTerm2. LC_TERMINAL can identify
+// it over SSH even when TERM_PROGRAM isn't forwarded.
+pub(super) fn is_iterm_terminal() -> bool {
+    ["TERM_PROGRAM", "LC_TERMINAL"]
+        .into_iter()
+        .any(|name| std::env::var(name).is_ok_and(|value| value.contains("iTerm")))
+}
+
 impl Printer for iTermPrinter {
     fn print(
         &self,
@@ -76,10 +84,13 @@ fn print_buffer(
     adjust_offset(stdout, config)?;
 
     let (w, h) = find_best_fit(img, config.width, config.height);
+    // When both dimensions are explicit, fill the requested rectangle even if it stretches the image.
+    let preserve_aspect_ratio = u8::from(config.width.is_none() || config.height.is_none());
 
     writeln!(
         stdout,
-        "\x1b]1337;File=inline=1;preserveAspectRatio=1;size={};width={};height={}:{}\x07",
+        "\x1b]1337;File=inline=1;preserveAspectRatio={};size={};width={};height={}:{}\x07",
+        preserve_aspect_ratio,
         img_content.len(),
         w,
         h,
@@ -92,9 +103,12 @@ fn print_buffer(
 
 /// Check if the iTerm protocol can be used
 fn check_iterm_support() -> bool {
+    if is_iterm_terminal() {
+        return true;
+    }
+
     if let Ok(term) = std::env::var("TERM_PROGRAM") {
-        if term.contains("iTerm")
-            || term.contains("WezTerm")
+        if term.contains("WezTerm")
             || term.contains("mintty")
             || term.contains("rio")
             || term.contains("WarpTerminal")
@@ -103,11 +117,7 @@ fn check_iterm_support() -> bool {
         }
     }
     if let Ok(lc_term) = std::env::var("LC_TERMINAL") {
-        if lc_term.contains("iTerm")
-            || lc_term.contains("WezTerm")
-            || lc_term.contains("mintty")
-            || lc_term.contains("rio")
-        {
+        if lc_term.contains("WezTerm") || lc_term.contains("mintty") || lc_term.contains("rio") {
             return true;
         }
     }
@@ -129,6 +139,27 @@ mod tests {
 
     use super::*;
     use image::GenericImage;
+
+    #[test]
+    fn test_print_with_explicit_width_and_height() {
+        let img = DynamicImage::new_rgba8(2, 2);
+        let config = Config {
+            width: Some(12),
+            height: Some(4),
+            ..Default::default()
+        };
+        let mut output = Vec::new();
+
+        assert_eq!(
+            iTermPrinter
+                .print(&TestKeys::new(&[]), &mut output, &img, &config)
+                .unwrap(),
+            (12, 4)
+        );
+        let output = std::str::from_utf8(&output).unwrap();
+        assert!(output.contains(";preserveAspectRatio=0;"));
+        assert!(output.contains(";width=12;height=4:"));
+    }
 
     #[test]
     fn test_print_e2e() {

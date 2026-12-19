@@ -1,3 +1,4 @@
+use crate::printer::read_key::{terminal_text, RawModeGuard};
 use crate::printer::ReadKey;
 use crate::ViuResult;
 use console::{Key, Term};
@@ -19,27 +20,28 @@ fn check_device_attrs(stdin: &impl ReadKey, stdout: &mut impl Write) -> ViuResul
     write!(stdout, "\x1b[c")?;
     stdout.flush()?;
 
-    let mut response = String::new();
+    let mut keys = Vec::new();
 
     while let Ok(key) = stdin.read_key() {
-        // exit on first "Unknown" key as we know that this is not a proper response anymore
-        if key == Key::Unknown {
+        let should_break = key == Key::Unknown;
+        keys.push(key);
+        let response = terminal_text(&keys);
+        if should_break || (response.starts_with("\x1b[") && response.ends_with('c')) {
             break;
-        }
-
-        if let Key::Char(c) = key {
-            response.push(c);
-            if c == 'c' {
-                break;
-            }
         }
     }
 
+    let response = terminal_text(&keys);
     Ok(response.contains(";4;") || response.contains(";4c"))
 }
 
 /// Check if Sixel protocol can be used
 fn check_sixel_support() -> bool {
+    // Prevent the DA1 capability reply from being echoed while the probe is read.
+    let Ok(_raw_mode) = RawModeGuard::new() else {
+        return false;
+    };
+
     let mut stdout = std::io::stdout();
     let stdin = Term::stdout();
     check_device_attrs(&stdin, &mut stdout).unwrap_or(false)

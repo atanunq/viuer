@@ -16,11 +16,8 @@ pub enum ViuError {
     KittyResponse(Vec<console::Key>),
     /// Kitty protocol not supported
     KittyNotSupported,
-    /// Error while printing with sixel
-    #[cfg(all(feature = "sixel", not(windows)))]
-    SixelError(sixel_rs::status::Error),
-    /// Boxed generic error.
-    #[cfg(any(feature = "icy_sixel", all(feature = "sixel", windows)))]
+    /// Error while printing with Sixel
+    #[cfg(feature = "icy_sixel")]
     IcySixelError(String),
     /// Error with SVG processing
     #[cfg(feature = "print-file-svg")]
@@ -46,13 +43,6 @@ impl From<tempfile::PersistError> for ViuError {
     }
 }
 
-#[cfg(all(feature = "sixel", not(windows)))]
-impl From<sixel_rs::status::Error> for ViuError {
-    fn from(e: sixel_rs::status::Error) -> Self {
-        ViuError::SixelError(e)
-    }
-}
-
 #[cfg(feature = "print-file-svg")]
 impl From<resvg::usvg::Error> for ViuError {
     fn from(err: resvg::usvg::Error) -> Self {
@@ -69,10 +59,8 @@ impl std::fmt::Display for ViuError {
             ViuError::Tempfile(e) => write!(f, "Tempfile error: {}", e),
             ViuError::KittyResponse(keys) => write!(f, "Kitty response: {:?}", keys),
             ViuError::KittyNotSupported => write!(f, "Kitty graphics protocol not supported"),
-            #[cfg(all(feature = "sixel", not(windows)))]
-            ViuError::SixelError(e) => write!(f, "Sixel error: {:?}", e),
-            #[cfg(any(feature = "icy_sixel", all(feature = "sixel", windows)))]
-            ViuError::IcySixelError(e) => write!(f, "Icy Sixel error: {:?}", e),
+            #[cfg(feature = "icy_sixel")]
+            ViuError::IcySixelError(e) => write!(f, "Sixel error: {:?}", e),
             #[cfg(feature = "print-file-svg")]
             ViuError::SVGProcessingError(s) => write!(f, "{}", s),
         }

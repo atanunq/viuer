@@ -1,4 +1,38 @@
 use console::{Key, Term};
+use std::io;
+
+// Keep terminal echo disabled across a whole query, not just one key read.
+pub(crate) struct RawModeGuard;
+
+impl RawModeGuard {
+    pub(crate) fn new() -> io::Result<Self> {
+        crossterm::terminal::enable_raw_mode()?;
+        Ok(Self)
+    }
+}
+
+impl Drop for RawModeGuard {
+    fn drop(&mut self) {
+        let _ = crossterm::terminal::disable_raw_mode();
+    }
+}
+
+// Rebuild escape sequences before matching because read_key may group their characters differently.
+pub(crate) fn terminal_text(keys: &[Key]) -> String {
+    let mut text = String::new();
+    for key in keys {
+        match key {
+            Key::Char(c) => text.push(*c),
+            Key::UnknownEscSeq(sequence) => {
+                text.push('\u{1b}');
+                text.extend(sequence);
+            }
+            Key::Escape => text.push('\u{1b}'),
+            _ => {}
+        }
+    }
+    text
+}
 
 /// Trait to allow reading keys from multiple inputs like [`Term`] (via [`Term::read_key`]) or a custom Testing utility.
 pub trait ReadKey {
@@ -8,6 +42,27 @@ pub trait ReadKey {
 impl ReadKey for Term {
     fn read_key(&self) -> std::io::Result<Key> {
         self.read_key()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::terminal_text;
+    use console::Key;
+
+    #[test]
+    fn reconstructs_terminal_sequences_across_key_chunks() {
+        let keys = [
+            Key::UnknownEscSeq(vec!['_', 'G', 'i', '=']),
+            Key::Char('3'),
+            Key::Char('1'),
+            Key::Char(';'),
+            Key::Char('O'),
+            Key::Char('K'),
+            Key::UnknownEscSeq(vec!['\\']),
+        ];
+
+        assert_eq!(terminal_text(&keys), "\x1b_Gi=31;OK\x1b\\");
     }
 }
 
