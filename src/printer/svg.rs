@@ -31,14 +31,11 @@ pub(super) fn try_load_svg_image<P: AsRef<Path>>(
     // the target size in pixels based on the desired resolution in pixels per cell as well as
     // the desired size in cells (`config.width` and/or `config.height`) or the terminal size.
     let svg_size = tree.size().to_int_size();
-    let (target_width_cells, target_height_cells) = {
-        // Create a dummy image with the SVG's dimensions to use find_best_fit.
-        // If the signature of `find_best_fit` is changed to width and height
-        // instead of img, dummy image can be removed.
-        let dummy_img =
-            DynamicImage::ImageRgba8(image::RgbaImage::new(svg_size.width(), svg_size.height()));
-        find_best_fit(&dummy_img, config.width, config.height)
-    };
+    let (target_width_cells, target_height_cells) = find_best_fit(
+        (svg_size.width(), svg_size.height()),
+        config.width,
+        config.height,
+    );
 
     // Determine the image size in pixels from the target size in cells and `svg_pixels_per_cell`
     let pixels_per_cell = config.svg_pixels_per_cell as u32;
