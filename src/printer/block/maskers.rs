@@ -8,12 +8,12 @@ use Shape::{
 pub(super) const UPPER_HALF_BLOCK: char = '▀';
 pub(super) const LOWER_HALF_BLOCK: char = '▄';
 
-/// Palette in selection order: when scores tie, the first glyph wins.
+/// Palette in selection order. Prefer the familiar half block on ties, including solid cells.
 pub(super) const GLYPHS: &[(char, Shape)] = &[
+    (LOWER_HALF_BLOCK, BottomEighths(4)),
     ('▁', BottomEighths(1)),
     ('▂', BottomEighths(2)),
     ('▃', BottomEighths(3)),
-    (LOWER_HALF_BLOCK, BottomEighths(4)),
     ('▅', BottomEighths(5)),
     ('▆', BottomEighths(6)),
     ('▇', BottomEighths(7)),

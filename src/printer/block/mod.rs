@@ -84,12 +84,11 @@ fn print_sub_blocks(
         .checked_mul(SUBPIXEL_COLUMNS)
         .filter(|&width| width > 0)
         .ok_or_else(sample_size_error)?;
-    // An odd source height leaves the lower half of the final terminal row empty.
+    // Sample every fitted cell in full, regardless of the source image's height.
     let sample_height = rows
         .checked_mul(SUBPIXEL_ROWS)
         .filter(|&height| height > 0)
-        .ok_or_else(sample_size_error)?
-        - (img.height() % 2) * HALF_BLOCK_ROWS;
+        .ok_or_else(sample_size_error)?;
     let half_block_height = sample_height / HALF_BLOCK_ROWS;
     let samples = resize_block_samples(
         img,
@@ -102,36 +101,21 @@ fn print_sub_blocks(
     // The row writer applies the horizontal offset at the start of each row.
     adjust_offset(stdout, &Config { x: 0, ..*config })?;
 
-    write_block_rows(
-        stdout,
-        width,
-        half_block_height,
-        config.x,
-        |x, y, has_bottom| {
-            if has_bottom {
-                if let Some((glyph, foreground, background)) = choose_mask_and_colors(
-                    &samples,
-                    x * SUBPIXEL_COLUMNS,
-                    y * HALF_BLOCK_ROWS,
-                    config,
-                ) {
-                    let mut colors = ColorSpec::new();
-                    colors.set_fg(Some(foreground)).set_bg(Some(background));
-                    return Some((glyph, colors));
-                }
-            }
+    write_block_rows(stdout, width, half_block_height, config.x, |x, y, _| {
+        if let Some((glyph, foreground, background)) =
+            choose_mask_and_colors(&samples, x * SUBPIXEL_COLUMNS, y * HALF_BLOCK_ROWS, config)
+        {
+            let mut colors = ColorSpec::new();
+            colors.set_fg(Some(foreground)).set_bg(Some(background));
+            return Some((glyph, colors));
+        }
 
-            let top = half_block_sample(&samples, x, y, config.transparent);
-            let top = half_block_color((x, y, &top), config);
-            let bottom = if has_bottom {
-                let pixel = half_block_sample(&samples, x, y + 1, config.transparent);
-                half_block_color((x, y + 1, &pixel), config)
-            } else {
-                None
-            };
-            half_block_cell(top, bottom)
-        },
-    )
+        let top = half_block_sample(&samples, x, y, config.transparent);
+        let top = half_block_color((x, y, &top), config);
+        let bottom = half_block_sample(&samples, x, y + 1, config.transparent);
+        let bottom = half_block_color((x, y + 1, &bottom), config);
+        half_block_cell(top, bottom)
+    })
 }
 
 /// Filter transparent images with premultiplied colors so hidden RGB values
@@ -496,14 +480,14 @@ mod tests {
     }
 
     #[test]
-    fn test_sub_block_render_height_matches_output() {
+    fn sub_blocks_fill_the_requested_rows_for_odd_and_even_source_heights() {
         let (width, height) = (6, 3);
         let config = Config {
             width: Some(width),
             height: Some(height),
             ..Default::default()
         };
-        for image_height in [8, 9] {
+        let render = |image_height| {
             let img = DynamicImage::new_rgb8(8, image_height);
             let mut stream = Ansi::new(Vec::new());
             assert_eq!(
@@ -512,7 +496,12 @@ mod tests {
             );
             let output = std::str::from_utf8(stream.get_ref()).unwrap();
             assert_eq!(output.lines().count(), height as usize);
-            assert_eq!(output.contains(UPPER_HALF_BLOCK), image_height % 2 == 1);
-        }
+            assert_eq!(
+                output.matches(LOWER_HALF_BLOCK).count(),
+                (width * height) as usize
+            );
+            stream.into_inner()
+        };
+        assert_eq!(render(9), render(8));
     }
 }
