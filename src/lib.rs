@@ -10,8 +10,8 @@
 //! provided by the `icy_sixel` feature, enabled by default.
 //!
 //! By default, `viuer` detects which protocols the terminal supports, preferring Sixel, then iTerm,
-//! then Kitty, and falls back to Unicode half blocks (▄ and ▀). Set [Config::protocol] to choose
-//! the output explicitly.
+//! then Kitty, and falls back to Unicode sub-blocks. Set [Config::protocol] to choose the
+//! output explicitly, for example [Protocol::Blocks] for traditional half blocks.
 //!
 //! ## Basic Usage
 //! The default features of this crate can only work with [image::DynamicImage]. The below example

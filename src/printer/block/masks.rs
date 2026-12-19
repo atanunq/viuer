@@ -1,5 +1,5 @@
 use super::maskers::GLYPHS;
-use super::{pixel_rgb, terminal_color};
+use super::{pixel_rgb, terminal_color, MIN_VISIBLE_ALPHA};
 use crate::Config;
 use image::{Rgba, RgbaImage};
 use std::sync::OnceLock;
@@ -9,6 +9,7 @@ use termcolor::Color;
 // represent every mask exactly.
 pub(super) const SUBPIXEL_ROWS: u32 = 8;
 pub(super) const SUBPIXEL_COLUMNS: u32 = 8;
+pub(super) const HALF_BLOCK_ROWS: u32 = SUBPIXEL_ROWS / 2;
 const SAMPLE_COUNT: usize = (SUBPIXEL_ROWS * SUBPIXEL_COLUMNS) as usize;
 
 /// A glyph's foreground and background positions in the cell's row-major sample array.
@@ -63,22 +64,41 @@ pub(super) fn choose_mask_and_colors(
             *pixel
         } else {
             // Use the same checkerboard coordinates as the half-block renderer.
-            let (r, g, b) = pixel_rgb(y / (SUBPIXEL_ROWS / 2), x / SUBPIXEL_COLUMNS, pixel, config);
+            let (r, g, b) = pixel_rgb(y / HALF_BLOCK_ROWS, x / SUBPIXEL_COLUMNS, pixel, config);
             Rgba([r, g, b, 255])
         }
     });
 
+    // Checkerboard blending makes every sample opaque. Only inspect alpha when
+    // the caller wants transparency preserved.
+    let opaque_totals = (!config.transparent || samples.iter().all(|pixel| pixel[3] == 255))
+        .then(|| RgbTotals::from_samples(samples.iter()));
+
+    // Fit colors in RGB and map only the winning pair to the terminal palette.
     let mut best = None;
     let mut best_score = f64::INFINITY;
     for mask in all_masks() {
-        let foreground = color_avg(&samples, &mask.foreground);
-        let background = color_avg(&samples, &mask.background);
-        // Half blocks handle cells that need a transparent foreground or background.
-        if foreground[3] < 128 || background[3] < 128 {
-            continue;
-        }
-        let score = color_error(&samples, &mask.foreground, &foreground)
-            + color_error(&samples, &mask.background, &background);
+        let (foreground, background, score) = if let Some(totals) = &opaque_totals {
+            let foreground_totals =
+                RgbTotals::from_samples(mask.foreground.iter().map(|&index| &samples[index]));
+            // The mask partitions the cell, so the background needs no sample reads.
+            let background_totals = totals.without(&foreground_totals);
+            let (foreground, foreground_error) =
+                foreground_totals.average_and_error(mask.foreground.len());
+            let (background, background_error) =
+                background_totals.average_and_error(mask.background.len());
+            (foreground, background, foreground_error + background_error)
+        } else {
+            let foreground = color_avg(mask.foreground.iter().map(|&index| &samples[index]), true);
+            let background = color_avg(mask.background.iter().map(|&index| &samples[index]), true);
+            // Half blocks handle cells that need a transparent foreground or background.
+            if foreground[3] < MIN_VISIBLE_ALPHA || background[3] < MIN_VISIBLE_ALPHA {
+                continue;
+            }
+            let score = color_error(&samples, &mask.foreground, &foreground)
+                + color_error(&samples, &mask.background, &background);
+            (foreground, background, score)
+        };
         if score < best_score {
             best = Some((mask.character, foreground, background));
             best_score = score;
@@ -94,6 +114,72 @@ pub(super) fn choose_mask_and_colors(
     Some((character, color(foreground), color(background)))
 }
 
+/// Average an 8×4 patch of the sub-block sample grid into one half-cell color.
+/// `row` is measured in half cells.
+pub(super) fn half_block_sample(
+    samples: &RgbaImage,
+    column: u32,
+    row: u32,
+    transparent: bool,
+) -> Rgba<u8> {
+    let x = column * SUBPIXEL_COLUMNS;
+    let y = row * HALF_BLOCK_ROWS;
+    color_avg(
+        (0..SUBPIXEL_COLUMNS * HALF_BLOCK_ROWS).map(|index| {
+            samples.get_pixel(x + index % SUBPIXEL_COLUMNS, y + index / SUBPIXEL_COLUMNS)
+        }),
+        transparent,
+    )
+}
+
+/// Per-channel totals for scoring a group of opaque samples in one pass.
+struct RgbTotals {
+    sums: [u32; 3],
+    squared_sums: [u32; 3],
+}
+
+impl RgbTotals {
+    fn from_samples<'a>(samples: impl Iterator<Item = &'a Rgba<u8>>) -> Self {
+        let mut totals = Self {
+            sums: [0; 3],
+            squared_sums: [0; 3],
+        };
+        for &Rgba([r, g, b, _]) in samples {
+            for (channel, value) in [r, g, b].into_iter().map(u32::from).enumerate() {
+                totals.sums[channel] += value;
+                totals.squared_sums[channel] += value * value;
+            }
+        }
+        totals
+    }
+
+    fn without(&self, subset: &Self) -> Self {
+        Self {
+            sums: std::array::from_fn(|channel| self.sums[channel] - subset.sums[channel]),
+            squared_sums: std::array::from_fn(|channel| {
+                self.squared_sums[channel] - subset.squared_sums[channel]
+            }),
+        }
+    }
+
+    /// Compute the same group error as `color_error` when every sample has alpha 255.
+    fn average_and_error(&self, count: usize) -> (Rgba<u8>, f64) {
+        let count = count as u32;
+        let mut average = Rgba([0, 0, 0, 255]);
+        let mut squared_error = 0;
+        for channel in 0..3 {
+            let sum = self.sums[channel];
+            let mean = sum / count;
+            average[channel] = mean as u8;
+            // Expand sum((sample - mean)^2) to avoid a second pass over the samples.
+            squared_error += self.squared_sums[channel] + count * mean * mean - 2 * mean * sum;
+        }
+        // For opaque samples, color_dist divides the RGB squared distance by 255 × 2.
+        let mean_distance = f64::from(squared_error) / (f64::from(count) * 510.);
+        (average, mean_distance * mean_distance)
+    }
+}
+
 /// Measure the difference between a sample and its group's average.
 /// RGB matters less when either color is transparent, but differences in opacity
 /// still count toward the error.
@@ -106,25 +192,32 @@ fn color_dist(c1: &Rgba<u8>, c2: &Rgba<u8>) -> f64 {
     (r * r / 255. + g * g / 255. + b * b / 255.) * aa + a * a * 3.
 }
 
-/// Find the single color that represents one side of the glyph. The cached indices
-/// let us average just that group's samples without copying them into another list.
-fn color_avg(samples: &[Rgba<u8>], indices: &[usize]) -> Rgba<u8> {
+/// Average the samples assigned to one color. With a transparent background,
+/// give RGB from nearly invisible samples less influence on the visible color.
+fn color_avg<'a>(
+    pixels: impl ExactSizeIterator<Item = &'a Rgba<u8>>,
+    weight_by_alpha: bool,
+) -> Rgba<u8> {
+    let len = pixels.len() as u32;
     let mut r = 0;
     let mut g = 0;
     let mut b = 0;
     let mut a = 0;
-    for &index in indices {
-        let c = samples[index];
-        r += c[0] as u32;
-        g += c[1] as u32;
-        b += c[2] as u32;
-        a += c[3] as u32;
+    let mut total_weight = 0;
+    for c in pixels {
+        let alpha = u32::from(c[3]);
+        let weight = if weight_by_alpha { alpha } else { 1 };
+        r += u32::from(c[0]) * weight;
+        g += u32::from(c[1]) * weight;
+        b += u32::from(c[2]) * weight;
+        a += alpha;
+        total_weight += weight;
     }
-    let len = indices.len() as u32;
+    let divisor = total_weight.max(1);
     Rgba([
-        (r / len) as u8,
-        (g / len) as u8,
-        (b / len) as u8,
+        (r / divisor) as u8,
+        (g / divisor) as u8,
+        (b / divisor) as u8,
         (a / len) as u8,
     ])
 }
@@ -144,6 +237,41 @@ fn color_error(samples: &[Rgba<u8>], indices: &[usize], average: &Rgba<u8>) -> f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opaque_scores_match_the_sample_by_sample_scorer() {
+        let samples: [Rgba<u8>; SAMPLE_COUNT] = std::array::from_fn(|index| {
+            Rgba([
+                (index * 17 + 3) as u8,
+                (index * 37 + 5) as u8,
+                (index * 63 + 11) as u8,
+                255,
+            ])
+        });
+        let totals = RgbTotals::from_samples(samples.iter());
+
+        for mask in all_masks() {
+            let foreground =
+                RgbTotals::from_samples(mask.foreground.iter().map(|&index| &samples[index]));
+            let background = totals.without(&foreground);
+            for (group, indices) in [
+                (&foreground, &mask.foreground),
+                (&background, &mask.background),
+            ] {
+                let (average, error) = group.average_and_error(indices.len());
+                assert_eq!(
+                    average,
+                    color_avg(indices.iter().map(|&index| &samples[index]), true)
+                );
+                let expected = color_error(&samples, indices, &average);
+                assert!(
+                    (error - expected).abs() <= expected.max(1.) * 1e-12,
+                    "mask {}: {error} differs from {expected}",
+                    mask.character
+                );
+            }
+        }
+    }
 
     #[test]
     fn renders_a_single_sample_row_as_a_lower_eighth_block() {

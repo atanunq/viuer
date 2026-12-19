@@ -2,20 +2,24 @@ mod maskers;
 mod masks;
 
 use crate::error::{ViuError, ViuResult};
-use crate::printer::{adjust_offset, find_best_fit, Printer, ReadKey};
+use crate::printer::{adjust_offset, find_best_fit, half_block_dimensions, Printer, ReadKey};
 use crate::Config;
 
 use ansi_colours::ansi256_from_rgb;
-use image::{imageops::FilterType, DynamicImage, GenericImageView, Rgba};
+use image::{imageops, imageops::FilterType, DynamicImage, GenericImageView, Rgba, RgbaImage};
 use std::io::Write;
 use termcolor::{BufferedStandardStream, Color, ColorChoice, ColorSpec, WriteColor};
 
-use self::masks::{choose_mask_and_colors, SUBPIXEL_COLUMNS, SUBPIXEL_ROWS};
+use self::maskers::{LOWER_HALF_BLOCK, UPPER_HALF_BLOCK};
+use self::masks::{
+    choose_mask_and_colors, half_block_sample, HALF_BLOCK_ROWS, SUBPIXEL_COLUMNS, SUBPIXEL_ROWS,
+};
 use crossterm::cursor::MoveRight;
 use crossterm::execute;
 
-const UPPER_HALF_BLOCK: char = '▀';
-const LOWER_HALF_BLOCK: char = '▄';
+// A terminal cell can only paint a color or leave it empty. Use majority
+// coverage so a few antialiased edge pixels don't paint a whole region.
+const MIN_VISIBLE_ALPHA: u8 = 128;
 
 const CHECKERBOARD_BACKGROUND_LIGHT: (u8, u8, u8) = (153, 153, 153);
 const CHECKERBOARD_BACKGROUND_DARK: (u8, u8, u8) = (102, 102, 102);
@@ -27,13 +31,13 @@ impl Printer for BlockPrinter {
     fn print(
         &self,
         _stdin: &impl ReadKey,
-        // TODO: The provided object is not used because termcolor needs an implementation of the WriteColor trait
         _stdout: &mut impl Write,
         img: &DynamicImage,
         config: &Config,
     ) -> ViuResult<(u32, u32)> {
+        // termcolor supplies a color-aware stream on both ANSI and Windows consoles.
         let mut stream = BufferedStandardStream::stdout(ColorChoice::Always);
-        print_to_writecolor(&mut stream, img, config)
+        print_half_blocks(&mut stream, img, config)
     }
 }
 
@@ -54,8 +58,8 @@ impl Printer for SubBlockPrinter {
 }
 
 /// Fit the image in terminal cells, then draw each cell with its best-matching
-/// glyph. Keep a second, two-samples-per-cell image for cells that need the
-/// half-block renderer. Return the number of columns and rows printed.
+/// glyph. Half-block fallbacks average the samples already resized for that cell.
+/// Return the number of terminal columns and rows printed.
 fn print_sub_blocks(
     stdout: &mut impl WriteColor,
     img: &DynamicImage,
@@ -80,55 +84,141 @@ fn print_sub_blocks(
         .checked_mul(SUBPIXEL_COLUMNS)
         .filter(|&width| width > 0)
         .ok_or_else(sample_size_error)?;
-    // Keep an odd source image's final half row consistent with the half-block renderer.
+    // An odd source height leaves the lower half of the final terminal row empty.
     let sample_height = rows
         .checked_mul(SUBPIXEL_ROWS)
         .filter(|&height| height > 0)
         .ok_or_else(sample_size_error)?
-        - (img.height() % 2) * (SUBPIXEL_ROWS / 2);
-    let half_block_height = sample_height / (SUBPIXEL_ROWS / 2);
-    let halves = img
-        .resize_exact(width, half_block_height, FilterType::CatmullRom)
-        .into_rgba8();
-    let samples = img
-        .resize_exact(sample_width, sample_height, FilterType::Triangle)
-        .into_rgba8();
+        - (img.height() % 2) * HALF_BLOCK_ROWS;
+    let half_block_height = sample_height / HALF_BLOCK_ROWS;
+    let samples = resize_block_samples(
+        img,
+        sample_width,
+        sample_height,
+        FilterType::Triangle,
+        config.transparent,
+    );
 
-    // adjust with x=0 and handle horizontal offset entirely below
+    // The row writer applies the horizontal offset at the start of each row.
     adjust_offset(stdout, &Config { x: 0, ..*config })?;
 
-    for row in 0..rows {
-        let y = row * 2;
-        let upper_half_only = y + 1 == half_block_height;
-        if config.x > 0 {
-            execute!(stdout, MoveRight(config.x))?;
-        }
-        for x in 0..width {
-            let mut colors = ColorSpec::new();
-            if !upper_half_only {
-                if let Some((character, foreground, background)) = choose_mask_and_colors(
+    write_block_rows(
+        stdout,
+        width,
+        half_block_height,
+        config.x,
+        |x, y, has_bottom| {
+            if has_bottom {
+                if let Some((glyph, foreground, background)) = choose_mask_and_colors(
                     &samples,
                     x * SUBPIXEL_COLUMNS,
-                    row * SUBPIXEL_ROWS,
+                    y * HALF_BLOCK_ROWS,
                     config,
                 ) {
+                    let mut colors = ColorSpec::new();
                     colors.set_fg(Some(foreground)).set_bg(Some(background));
-                    stdout.set_color(&colors)?;
-                    write!(stdout, "{character}")?;
-                    continue;
+                    return Some((glyph, colors));
                 }
             }
 
-            colors.set_bg(half_block_color((x, y, halves.get_pixel(x, y)), config));
-            if !upper_half_only {
-                colors.set_fg(half_block_color(
-                    (x, y + 1, halves.get_pixel(x, y + 1)),
-                    config,
-                ));
-            }
-            write_colored_character(stdout, &colors, upper_half_only)?;
+            let top = half_block_sample(&samples, x, y, config.transparent);
+            let top = half_block_color((x, y, &top), config);
+            let bottom = if has_bottom {
+                let pixel = half_block_sample(&samples, x, y + 1, config.transparent);
+                half_block_color((x, y + 1, &pixel), config)
+            } else {
+                None
+            };
+            half_block_cell(top, bottom)
+        },
+    )
+}
+
+/// Filter transparent images with premultiplied colors so hidden RGB values
+/// cannot bleed into visible edges. Restore straight alpha for glyph matching.
+fn resize_block_samples(
+    img: &DynamicImage,
+    width: u32,
+    height: u32,
+    filter: FilterType,
+    transparent: bool,
+) -> RgbaImage {
+    if img.dimensions() == (width, height) {
+        return img.to_rgba8();
+    }
+    if !transparent || !img.color().has_alpha() {
+        return img.resize_exact(width, height, filter).into_rgba8();
+    }
+
+    let mut premultiplied = img.to_rgba32f();
+    for Rgba([r, g, b, alpha]) in premultiplied.pixels_mut() {
+        *r *= *alpha;
+        *g *= *alpha;
+        *b *= *alpha;
+    }
+    let mut samples = imageops::resize(&premultiplied, width, height, filter);
+    for Rgba([r, g, b, alpha]) in samples.pixels_mut() {
+        if *alpha > 0. {
+            *r /= *alpha;
+            *g /= *alpha;
+            *b /= *alpha;
         }
-        if row + 1 < rows {
+    }
+    DynamicImage::ImageRgba32F(samples).into_rgba8()
+}
+
+/// Render the image as two vertical color samples per terminal cell.
+fn print_half_blocks(
+    stdout: &mut impl WriteColor,
+    img: &DynamicImage,
+    config: &Config,
+) -> ViuResult<(u32, u32)> {
+    // The row writer applies the horizontal offset at the start of each row.
+    adjust_offset(stdout, &Config { x: 0, ..*config })?;
+
+    let (width, height) = half_block_dimensions(img, config.width, config.height);
+    let img_buffer = resize_block_samples(
+        img,
+        width,
+        height,
+        FilterType::CatmullRom,
+        config.transparent,
+    );
+
+    write_block_rows(stdout, width, height, config.x, |x, y, has_bottom| {
+        let top = half_block_color((x, y, img_buffer.get_pixel(x, y)), config);
+        let bottom = if has_bottom {
+            half_block_color((x, y + 1, img_buffer.get_pixel(x, y + 1)), config)
+        } else {
+            None
+        };
+        half_block_cell(top, bottom)
+    })
+}
+
+/// Write either text renderer's cells, handling offsets, empty cells, and row breaks.
+/// `height` and the row passed to `cell` are in half-cell units.
+fn write_block_rows(
+    stdout: &mut impl WriteColor,
+    width: u32,
+    height: u32,
+    x_offset: u16,
+    mut cell: impl FnMut(u32, u32, bool) -> Option<(char, ColorSpec)>,
+) -> ViuResult<(u32, u32)> {
+    for y in (0..height).step_by(2) {
+        if x_offset > 0 {
+            execute!(stdout, MoveRight(x_offset))?;
+        }
+        let has_bottom = y + 1 < height;
+        for x in 0..width {
+            if let Some((glyph, colors)) = cell(x, y, has_bottom) {
+                stdout.set_color(&colors)?;
+                write!(stdout, "{glyph}")?;
+            } else {
+                execute!(stdout, MoveRight(1))?;
+            }
+        }
+        if height - y > 2 {
             stdout.reset()?;
             writeln!(stdout, "\r")?;
         }
@@ -137,123 +227,26 @@ fn print_sub_blocks(
     stdout.reset()?;
     writeln!(stdout)?;
     stdout.flush()?;
-    Ok((width, rows))
+    Ok((width, height.div_ceil(2)))
 }
 
-/// Render the image as two vertical color samples per terminal cell.
-fn print_to_writecolor(
-    stdout: &mut impl WriteColor,
-    img: &DynamicImage,
-    config: &Config,
-) -> ViuResult<(u32, u32)> {
-    // adjust with x=0 and handle horizontal offset entirely below
-    adjust_offset(stdout, &Config { x: 0, ..*config })?;
-
-    // resize the image so that it fits in the constraints, if any
-    let img = super::resize(img, config.width, config.height);
-    let (width, height) = img.dimensions();
-
-    let mut row_color_buffer: Vec<ColorSpec> = vec![ColorSpec::new(); width as usize];
-    let img_buffer = img.to_rgba8(); //TODO: Can conversion be avoided?
-
-    for (curr_row, img_row) in img_buffer.enumerate_rows() {
-        let is_even_row = curr_row % 2 == 0;
-        let is_last_row = curr_row == height - 1;
-
-        // move right if x offset is specified
-        if config.x > 0 && (!is_even_row || is_last_row) {
-            execute!(stdout, MoveRight(config.x))?;
-        }
-
-        for pixel in img_row {
-            // choose the half block's color
-            let color = half_block_color((pixel.0, curr_row, pixel.2), config);
-
-            // Even rows modify the background, odd rows the foreground
-            // because lower half blocks are used by default
-            let colorspec = &mut row_color_buffer[pixel.0 as usize];
-            if is_even_row {
-                colorspec.set_bg(color);
-                if is_last_row {
-                    write_colored_character(stdout, colorspec, true)?;
-                }
-            } else {
-                colorspec.set_fg(color);
-                write_colored_character(stdout, colorspec, false)?;
-            }
-        }
-
-        if !is_even_row && !is_last_row {
-            stdout.reset()?;
-            writeln!(stdout, "\r")?;
-        }
-    }
-
-    stdout.reset()?;
-    writeln!(stdout)?;
-    stdout.flush()?;
-
-    Ok((width, height / 2 + height % 2))
-}
-
-/// Draw a half-block cell. Choose which half the glyph covers so any transparent
-/// half remains unpainted; skip the cell entirely when neither half has a color.
-fn write_colored_character(
-    stdout: &mut impl WriteColor,
-    c: &ColorSpec,
-    is_last_row: bool,
-) -> ViuResult {
-    let out_color;
-    let mut new_color;
-    let out_char;
-    // On the last row use upper blocks and leave the bottom half empty (transparent)
-    if is_last_row {
-        new_color = ColorSpec::new();
-        if let Some(bg) = c.bg() {
-            new_color.set_fg(Some(*bg));
-            out_char = UPPER_HALF_BLOCK;
-        } else {
-            execute!(stdout, MoveRight(1))?;
-            return Ok(());
-        }
-        out_color = &new_color;
+/// `▀` and `▄` are complementary, so there is no need to score both shapes.
+/// Use `▀` only when the lower half must stay empty, such as on an unpaired row.
+fn half_block_cell(top: Option<Color>, bottom: Option<Color>) -> Option<(char, ColorSpec)> {
+    let mut colors = ColorSpec::new();
+    let glyph = if let Some(bottom) = bottom {
+        colors.set_fg(Some(bottom)).set_bg(top);
+        LOWER_HALF_BLOCK
     } else {
-        match (c.fg(), c.bg()) {
-            (None, None) => {
-                // completely transparent
-                execute!(stdout, MoveRight(1))?;
-                return Ok(());
-            }
-            (Some(bottom), None) => {
-                // only top transparent
-                new_color = ColorSpec::new();
-                new_color.set_fg(Some(*bottom));
-                out_color = &new_color;
-                out_char = LOWER_HALF_BLOCK;
-            }
-            (None, Some(top)) => {
-                // only bottom transparent
-                new_color = ColorSpec::new();
-                new_color.set_fg(Some(*top));
-                out_color = &new_color;
-                out_char = UPPER_HALF_BLOCK;
-            }
-            (Some(_top), Some(_bottom)) => {
-                // both parts have a color
-                out_color = c;
-                out_char = LOWER_HALF_BLOCK;
-            }
-        }
-    }
-    stdout.set_color(out_color)?;
-    write!(stdout, "{}", out_char)?;
-
-    Ok(())
+        colors.set_fg(Some(top?));
+        UPPER_HALF_BLOCK
+    };
+    Some((glyph, colors))
 }
 
-/// A fully transparent sample has no terminal color in transparent mode.
+/// Leave a half cell unpainted if less than half of it is covered.
 fn half_block_color((col, row, pixel): (u32, u32, &Rgba<u8>), config: &Config) -> Option<Color> {
-    if config.transparent && pixel[3] == 0 {
+    if config.transparent && pixel[3] < MIN_VISIBLE_ALPHA {
         return None;
     }
     Some(terminal_color(
@@ -271,8 +264,8 @@ fn checkerboard(row: u32, col: u32) -> (u8, u8, u8) {
     }
 }
 
-#[inline(always)]
 /// Preserve RGB when truecolor is enabled; otherwise map to the ANSI 256-color palette.
+#[inline(always)]
 fn terminal_color(rgb: (u8, u8, u8), truecolor: bool) -> Color {
     if truecolor {
         Color::Rgb(rgb.0, rgb.1, rgb.2)
@@ -294,12 +287,13 @@ fn over(fg: u8, bg: u8, alpha: u8) -> u8 {
 /// This assumes premultiplied alpha (standard Porter-Duff compositing).
 #[inline(always)]
 fn over_porter_duff(fg: u8, bg: u8, alpha: u8) -> u8 {
-    ((fg as u16 + bg as u16 * (255u16 - alpha as u16)) / 255) as _
+    // The foreground already includes alpha; only scale the background's contribution.
+    fg.saturating_add((u16::from(bg) * (255 - u16::from(alpha)) / 255) as u8)
 }
 
-#[inline(always)]
 /// Blend against the checkerboard when transparency is disabled. The coordinates
 /// are in half-block samples so both renderers use the same checkerboard pattern.
+#[inline(always)]
 fn pixel_rgb(row: u32, col: u32, color: &Rgba<u8>, config: &Config) -> (u8, u8, u8) {
     let alpha = color[3];
 
@@ -331,7 +325,101 @@ fn pixel_rgb(row: u32, col: u32, color: &Rgba<u8>, config: &Config) -> (u8, u8, 
 mod tests {
     use super::*;
     use termcolor::{Ansi, Color};
-    // Note: truecolor is not supported in CI. Hence, it should be disabled when writing the tests
+
+    #[test]
+    fn blends_premultiplied_pixels_without_scaling_foreground_twice() {
+        let config = Config {
+            premultiplied_alpha: true,
+            ..Default::default()
+        };
+        let pixel = Rgba([128, 0, 0, 128]);
+        assert_eq!(pixel_rgb(0, 0, &pixel, &config), (178, 50, 50));
+    }
+
+    #[test]
+    fn sub_blocks_leave_fully_transparent_cells_unpainted() {
+        let img = DynamicImage::new_rgba8(8, 8);
+        let config = Config {
+            width: Some(1),
+            height: Some(1),
+            transparent: true,
+            absolute_offset: false,
+            ..Default::default()
+        };
+        let mut stream = Ansi::new(Vec::new());
+
+        assert_eq!(
+            print_sub_blocks(&mut stream, &img, &config).unwrap(),
+            (1, 1)
+        );
+        assert_eq!(stream.get_ref(), b"\x1b[1C\x1b[0m\n");
+    }
+
+    #[test]
+    fn sub_block_fallback_averages_the_visible_half_of_the_sample_grid() {
+        let img = DynamicImage::ImageRgba8(image::RgbaImage::from_fn(8, 8, |x, y| {
+            if y < 4 {
+                Rgba([if x < 4 { 100 } else { 200 }, 0, 0, 255])
+            } else if x == 0 {
+                Rgba([255, 255, 255, 255])
+            } else {
+                Rgba([255, 255, 255, 0])
+            }
+        }));
+        let config = Config {
+            width: Some(1),
+            height: Some(1),
+            transparent: true,
+            absolute_offset: false,
+            truecolor: true,
+            ..Default::default()
+        };
+        let mut stream = Ansi::new(Vec::new());
+
+        assert_eq!(
+            print_sub_blocks(&mut stream, &img, &config).unwrap(),
+            (1, 1)
+        );
+        assert_eq!(
+            std::str::from_utf8(stream.get_ref()).unwrap(),
+            "\x1b[0m\x1b[38;2;150;0;0m▀\x1b[0m\n"
+        );
+    }
+
+    #[test]
+    fn transparent_pixels_do_not_tint_block_edges() {
+        let render = |hidden_rgb, sub_blocks| {
+            let img = DynamicImage::ImageRgba8(image::RgbaImage::from_fn(20, 19, |x, y| {
+                if (y / 2..y / 2 + 5).contains(&x) {
+                    Rgba([0, 0, 0, 255])
+                } else {
+                    Rgba([hidden_rgb, hidden_rgb, hidden_rgb, 0])
+                }
+            }));
+            let config = Config {
+                width: Some(3),
+                height: Some(3),
+                transparent: true,
+                truecolor: true,
+                ..Default::default()
+            };
+            let mut stream = Ansi::new(Vec::new());
+            if sub_blocks {
+                print_sub_blocks(&mut stream, &img, &config).unwrap();
+            } else {
+                print_half_blocks(&mut stream, &img, &config).unwrap();
+            }
+            stream.into_inner()
+        };
+
+        for sub_blocks in [false, true] {
+            let output = render(255, sub_blocks);
+            assert!(std::str::from_utf8(&output)
+                .unwrap()
+                .contains("\x1b[38;2;0;0;0m"));
+            assert_eq!(output, render(0, sub_blocks));
+        }
+    }
 
     #[test]
     fn test_block_printer_e2e() {
@@ -343,7 +431,7 @@ mod tests {
             ..Default::default()
         };
 
-        let (w, h) = print_to_writecolor(&mut buf, &img, &config).unwrap();
+        let (w, h) = print_half_blocks(&mut buf, &img, &config).unwrap();
         assert_eq!((w, h), (5, 2));
 
         assert_eq!(
@@ -362,7 +450,7 @@ mod tests {
             ..Default::default()
         };
 
-        let (w, h) = print_to_writecolor(&mut buf, &img, &config).unwrap();
+        let (w, h) = print_half_blocks(&mut buf, &img, &config).unwrap();
         assert_eq!((w, h), (5, 2));
 
         assert_eq!(
@@ -381,7 +469,7 @@ mod tests {
             absolute_offset: false,
             ..Default::default()
         };
-        let (w, h) = print_to_writecolor(&mut buf, &img, &config).unwrap();
+        let (w, h) = print_half_blocks(&mut buf, &img, &config).unwrap();
         assert_eq!((w, h), (4, 2));
 
         assert_eq!(
@@ -391,87 +479,20 @@ mod tests {
     }
 
     #[test]
-    fn test_write_colored_char_only_fg() {
-        let mut buf = Ansi::new(vec![]);
-        let mut c = ColorSpec::new();
-
-        c.set_fg(Some(Color::Rgb(10, 20, 30)));
-
-        write_colored_character(&mut buf, &c, false).unwrap();
-        assert_eq!(
-            std::str::from_utf8(buf.get_ref()).unwrap(),
-            "\x1b[0m\x1b[38;2;10;20;30m▄"
-        );
-    }
-
-    #[test]
-    fn test_write_colored_char_only_bg() {
-        let mut buf = Ansi::new(vec![]);
-        let mut c = ColorSpec::new();
-
-        c.set_bg(Some(Color::Rgb(50, 60, 70)));
-
-        write_colored_character(&mut buf, &c, false).unwrap();
-        assert_eq!(
-            std::str::from_utf8(buf.get_ref()).unwrap(),
-            "\x1b[0m\x1b[38;2;50;60;70m▀"
-        );
-    }
-
-    #[test]
-    fn test_write_colored_char_fg_and_bg() {
-        let mut buf = Ansi::new(vec![]);
-        let mut c = ColorSpec::new();
-
-        c.set_fg(Some(Color::Rgb(10, 20, 30)));
-        c.set_bg(Some(Color::Rgb(15, 25, 35)));
-
-        write_colored_character(&mut buf, &c, false).unwrap();
-        assert_eq!(
-            std::str::from_utf8(buf.get_ref()).unwrap(),
-            "\x1b[0m\x1b[38;2;10;20;30m\x1b[48;2;15;25;35m▄"
-        );
-    }
-
-    #[test]
-    fn test_write_colored_char_no_color() {
-        let mut buf = Ansi::new(vec![]);
-        let c = ColorSpec::new();
-
-        write_colored_character(&mut buf, &c, false).unwrap();
-        // expect to print nothing, just move cursor to the right
-        assert_eq!(std::str::from_utf8(buf.get_ref()).unwrap(), "\x1b[1C");
-    }
-
-    #[test]
-    fn test_write_colored_char_last_row_bg() {
-        let mut buf = Ansi::new(vec![]);
-        let mut c = ColorSpec::new();
-
-        c.set_bg(Some(Color::Rgb(10, 20, 30)));
-
-        write_colored_character(&mut buf, &c, true).unwrap();
-        assert_eq!(
-            std::str::from_utf8(buf.get_ref()).unwrap(),
-            "\x1b[0m\x1b[38;2;10;20;30m▀"
-        );
-    }
-
-    #[test]
-    fn test_write_colored_char_last_row_no_bg() {
-        let mut buf = Ansi::new(vec![]);
-        let mut c = ColorSpec::new();
-
-        // test with no color
-        write_colored_character(&mut buf, &c, true).unwrap();
-        assert_eq!(std::str::from_utf8(buf.get_ref()).unwrap(), "\x1b[1C");
-
-        c.set_fg(Some(Color::Rgb(10, 20, 30)));
-
-        // test with fg (unusual case)
-        let mut buf = Ansi::new(vec![]);
-        write_colored_character(&mut buf, &c, true).unwrap();
-        assert_eq!(std::str::from_utf8(buf.get_ref()).unwrap(), "\x1b[1C");
+    fn half_block_cells_paint_only_the_visible_halves() {
+        let top = Color::Rgb(15, 25, 35);
+        let bottom = Color::Rgb(10, 20, 30);
+        assert!(half_block_cell(None, None).is_none());
+        for (top, bottom, glyph, fg, bg) in [
+            (None, Some(bottom), '▄', bottom, None),
+            (Some(top), None, '▀', top, None),
+            (Some(top), Some(bottom), '▄', bottom, Some(top)),
+        ] {
+            let (character, colors) = half_block_cell(top, bottom).unwrap();
+            assert_eq!(character, glyph);
+            assert_eq!(colors.fg(), Some(&fg));
+            assert_eq!(colors.bg().copied(), bg);
+        }
     }
 
     #[test]

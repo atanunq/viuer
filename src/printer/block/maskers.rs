@@ -5,12 +5,15 @@ use Shape::{
     UpperRight,
 };
 
+pub(super) const UPPER_HALF_BLOCK: char = '▀';
+pub(super) const LOWER_HALF_BLOCK: char = '▄';
+
 /// Palette in selection order: when scores tie, the first glyph wins.
 pub(super) const GLYPHS: &[(char, Shape)] = &[
     ('▁', BottomEighths(1)),
     ('▂', BottomEighths(2)),
     ('▃', BottomEighths(3)),
-    ('▄', BottomEighths(4)),
+    (LOWER_HALF_BLOCK, BottomEighths(4)),
     ('▅', BottomEighths(5)),
     ('▆', BottomEighths(6)),
     ('▇', BottomEighths(7)),

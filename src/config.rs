@@ -6,8 +6,9 @@ use crate::utils;
 /// Configuration struct to customize printing behaviour.
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// Enable true transparency instead of checkerboard background.
-    /// Available only for the block protocols. Defaults to false.
+    /// Leave sufficiently transparent regions unpainted instead of blending them over a checkerboard.
+    /// Available only for the block protocols. Terminal glyphs do not support partial opacity.
+    /// Defaults to false.
     pub transparent: bool,
     /// If we assume the alpha channel is premultiplied for blending with the
     /// checkerboard background.
@@ -32,7 +33,7 @@ pub struct Config {
     /// Use truecolor if the terminal supports it. Defaults to true.
     pub truecolor: bool,
     /// Force a protocol without detecting terminal support or consulting the `use_*` settings.
-    /// `None` (the default) auto-detects among the enabled protocols and falls back to half blocks.
+    /// `None` (the default) auto-detects among the enabled protocols and falls back to sub-blocks.
     pub protocol: Option<Protocol>,
     /// Use Kitty protocol if the terminal supports it. Defaults to true.
     pub use_kitty: bool,
@@ -47,7 +48,7 @@ impl Config {
     /// Returns the protocol that printing will use.
     ///
     /// With no forced protocol, tries enabled backends in order: Sixel, iTerm, then Kitty.
-    /// Detection may query the terminal. If none are available, returns half blocks.
+    /// Detection may query the terminal. If none are available, returns [`Protocol::SubBlocks`].
     pub fn resolved_protocol(&self) -> Protocol {
         if let Some(protocol) = self.protocol {
             return protocol;
@@ -63,7 +64,7 @@ impl Config {
         } else if self.use_kitty && get_kitty_support() != KittySupport::None {
             Protocol::Kitty
         } else {
-            Protocol::Blocks
+            Protocol::SubBlocks
         }
     }
 }
@@ -86,5 +87,25 @@ impl std::default::Default for Config {
             #[cfg(feature = "icy_sixel")]
             use_sixel: true,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn automatic_selection_falls_back_to_sub_blocks() {
+        let mut config = Config {
+            use_kitty: false,
+            use_iterm: false,
+            #[cfg(feature = "icy_sixel")]
+            use_sixel: false,
+            ..Default::default()
+        };
+        assert_eq!(config.resolved_protocol(), Protocol::SubBlocks);
+
+        config.protocol = Some(Protocol::Blocks);
+        assert_eq!(config.resolved_protocol(), Protocol::Blocks);
     }
 }
