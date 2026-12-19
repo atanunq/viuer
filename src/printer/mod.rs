@@ -12,6 +12,7 @@ use std::path::Path;
 
 mod block;
 pub use block::BlockPrinter;
+use block::SubBlockPrinter;
 
 mod kitty;
 pub use kitty::{get_kitty_support, KittyPrinter, KittySupport};
@@ -69,6 +70,9 @@ pub trait Printer {
 pub enum Protocol {
     /// Colored Unicode half blocks.
     Blocks,
+    /// Colored Unicode fractional blocks and quadrants.
+    /// The fallback when auto-detection finds no graphics protocol.
+    SubBlocks,
     /// Kitty graphics protocol.
     Kitty,
     /// iTerm inline images protocol.
@@ -88,6 +92,7 @@ impl Printer for Protocol {
     ) -> ViuResult<(u32, u32)> {
         match self {
             Protocol::Blocks => BlockPrinter.print(stdin, stdout, img, config),
+            Protocol::SubBlocks => SubBlockPrinter.print(stdin, stdout, img, config),
             Protocol::Kitty => KittyPrinter.print(stdin, stdout, img, config),
             Protocol::ITerm => iTermPrinter.print(stdin, stdout, img, config),
             #[cfg(feature = "icy_sixel")]
@@ -105,6 +110,7 @@ impl Printer for Protocol {
     ) -> ViuResult<(u32, u32)> {
         match self {
             Protocol::Blocks => BlockPrinter.print_from_file(stdin, stdout, filename, config),
+            Protocol::SubBlocks => SubBlockPrinter.print_from_file(stdin, stdout, filename, config),
             Protocol::Kitty => KittyPrinter.print_from_file(stdin, stdout, filename, config),
             Protocol::ITerm => iTermPrinter.print_from_file(stdin, stdout, filename, config),
             #[cfg(feature = "icy_sixel")]
@@ -116,16 +122,22 @@ impl Printer for Protocol {
 /// Resize a [image::DynamicImage] so that it fits within optional width and height bounds.
 /// If none are provided, terminal size is used instead.
 pub fn resize(img: &DynamicImage, width: Option<u32>, height: Option<u32>) -> DynamicImage {
+    let (width, height) = half_block_dimensions(img, width, height);
+    img.resize_exact(width, height, image::imageops::FilterType::CatmullRom)
+}
+
+/// Convert the fitted terminal size into one sample per half-cell.
+fn half_block_dimensions(
+    img: &DynamicImage,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> (u32, u32) {
     let (w, h) = find_best_fit(img, width, height);
 
     // find_best_fit returns values in terminal cells. Hence, we multiply by two
     // because a 5x10 image can fit in 5x5 cells. However, a 5x9 image will also
     // fit in 5x5 and 1 is deducted in such cases.
-    img.resize_exact(
-        w,
-        2 * h - img.height() % 2,
-        image::imageops::FilterType::CatmullRom,
-    )
+    (w, 2 * h - img.height() % 2)
 }
 
 /// Find the best dimensions for the printed image, based on user's input.

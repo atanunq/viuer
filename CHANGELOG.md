@@ -1,3 +1,9 @@
+## Unreleased
+- Add `Protocol::SubBlocks` for Unicode fractional blocks and quadrants. Use it
+  when auto-detection finds no graphics protocol; `Protocol::Blocks` still
+  selects traditional half blocks.
+- Preserve visible edge colors when resizing transparent images in both block modes.
+
 ## 0.14.0
 - Stop enabling the unused AVIF encoder in `print-file` to reduce the number of dependencies
 

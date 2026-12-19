@@ -14,8 +14,17 @@ tries them in this order:
 2. [iTerm](https://iterm2.com/documentation-images.html)
 3. [Kitty](https://sw.kovidgoyal.net/kitty/graphics-protocol.html)
 
-If none are available, it falls back to Unicode half blocks (▄ and ▀).
-Set `Config::protocol` to choose the output explicitly.
+If none are available, it falls back to Unicode sub-blocks. This renderer samples
+an 8×8 grid per terminal cell, then picks a fractional block or quadrant and two
+colors that best match those pixels. It needs a terminal font that displays the
+Unicode Block Elements glyphs.
+
+Set `Config::protocol` to `Some(Protocol::SubBlocks)` to force sub-blocks, or to
+`Some(Protocol::Blocks)` for traditional half blocks (`▄` and `▀`). Both modes
+use truecolor when enabled and the 256-color palette otherwise. Set
+`Config::transparent` to leave transparent areas unpainted. Terminal glyphs
+cannot represent partial opacity, so antialiased edges may look sharper than
+with a graphics protocol.
 
 For a demo of the library's usage and example screenshots, see
 [`viu`](https://github.com/atanunq/viu?tab=readme-ov-file#examples).
