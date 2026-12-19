@@ -63,6 +63,32 @@ let conf = Config {
 print_from_file("img.jpg", &conf).expect("Image printing failed.");
 ```
 
+### SVG files
+
+Enable the optional `print-file-svg` Cargo feature to print `.svg` files:
+
+```sh
+cargo add viuer --features print-file-svg
+```
+
+`print-file-svg` also enables `print-file`. Pass an SVG path to the same API:
+
+```rust
+use viuer::{print_from_file, Config};
+
+let conf = Config {
+    width: Some(40),
+    ..Default::default()
+};
+print_from_file("logo.svg", &conf).expect("SVG printing failed.");
+```
+
+viuer rasterizes the SVG with [resvg](https://crates.io/crates/resvg) before
+passing it to the selected terminal protocol, so SVG files work with every
+enabled renderer. `Config::svg_pixels_per_cell` controls rasterization resolution
+and defaults to 16. Use `Config::width` and `Config::height` to set the display
+size in terminal cells.
+
 ## Docs
 
 Find all the configuration options in the [full documentation](https://docs.rs/viuer/latest/viuer/).
