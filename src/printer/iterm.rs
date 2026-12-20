@@ -155,14 +155,34 @@ fn check_iterm_support() -> bool {
         }
     }
 
-    // If it's an unknown terminal, ask for capabilities
+    if std::env::var("TERM_FEATURES").is_ok_and(|features| term_features_support_iterm(&features)) {
+        return true;
+    }
+
     probe_iterm_support()
+}
+
+fn term_features_support_iterm(features: &str) -> bool {
+    // The feature string ends at the first non-alphanumeric character.
+    let codes = features
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .next()
+        .unwrap_or_default();
+
+    // The spec uses F for both FOCUS_REPORTING and FILE. iTerm2 emits one F for
+    // each, so a single F is ambiguous and should leave detection to the probes.
+    codes
+        .match_indices('F')
+        .filter(|(index, _)| matches!(codes.as_bytes().get(index + 1), None | Some(b'A'..=b'Z')))
+        .nth(1)
+        .is_some()
 }
 
 /// Probe terminals that aren't recognized by their environment variables.
 ///
-/// See [Terminal Feature Reporting](https://iterm2.com/feature-reporting/) for
-/// `Capabilities` and [Report Cell Size](https://iterm2.com/documentation-escape-codes.html#report-cell-size)
+/// [Terminal Feature Reporting](https://iterm2.com/feature-reporting/) defines
+/// both `TERM_FEATURES`, checked before probing, and the `OSC 1337;Capabilities` query.
+/// See [Report Cell Size](https://iterm2.com/documentation-escape-codes.html#report-cell-size)
 /// for the fallback query.
 fn probe_iterm_support() -> bool {
     let term = Term::stdout();
@@ -190,6 +210,20 @@ mod tests {
     use super::*;
     use console::Key;
     use image::GenericImage;
+
+    #[test]
+    fn term_features_detects_file_and_focus_codes() {
+        assert!(term_features_support_iterm("T3LrFBGsSxFP"));
+        assert!(term_features_support_iterm("FF"));
+        assert!(term_features_support_iterm("FF;future extension"));
+    }
+
+    #[test]
+    fn term_features_ignores_ambiguous_or_unrelated_codes() {
+        for features in ["", "T3LrSx", "T3FSx", "FFo", "FF12", "F;F"] {
+            assert!(!term_features_support_iterm(features), "{features:?}");
+        }
+    }
 
     #[test]
     fn test_print_with_explicit_width_and_height() {
