@@ -1,16 +1,25 @@
+use super::iterm::is_iterm_terminal;
 use crate::error::{ViuError, ViuResult};
-use crate::printer::{adjust_offset, find_best_fit, Printer};
-use crate::Config;
+use crate::printer::read_key::{terminal_text, RawModeGuard};
+use crate::printer::{adjust_offset, find_best_fit, Printer, ReadKey};
+use crate::utils::terminal_size;
+use crate::{Config, Protocol};
 use base64::{engine::general_purpose, Engine};
 use console::{Key, Term};
-use std::io::Error;
+use image::GenericImageView;
 use std::io::Write;
+use std::io::{Error, ErrorKind};
 use std::sync::LazyLock;
 use tempfile::NamedTempFile;
 
+#[derive(Debug)]
 pub struct KittyPrinter;
 
 const TEMP_FILE_PREFIX: &str = ".tty-graphics-protocol.viuer.";
+// DSR response: CSI 0 n, as specified by the terminal device-status-report protocol.
+const DSR_RESPONSE_END: &str = "\x1b[0n";
+// Kitty replies terminate with ST (ESC backslash), per the Kitty graphics protocol.
+const KITTY_RESPONSE_END: &str = "\x1b\\";
 static KITTY_SUPPORT: LazyLock<KittySupport> = LazyLock::new(check_kitty_support);
 
 /// Returns the terminal's support for the Kitty graphics protocol.
@@ -21,26 +30,57 @@ pub fn get_kitty_support() -> KittySupport {
 impl Printer for KittyPrinter {
     fn print(
         &self,
+        stdin: &impl ReadKey,
         stdout: &mut impl Write,
         img: &image::DynamicImage,
         config: &Config,
     ) -> ViuResult<(u32, u32)> {
-        match get_kitty_support() {
+        let support = if config.protocol == Some(Protocol::Kitty) {
+            // File transfer is faster, but checking whether the terminal can read our
+            // temporary file requires a reply. Forced output skips that probe and sends
+            // the image inline, which works without waiting for the terminal.
+            KittySupport::Remote
+        } else {
+            get_kitty_support()
+        };
+        let result = match support {
             KittySupport::None => Err(ViuError::KittyNotSupported),
             KittySupport::Local => {
                 // print from file
-                print_local(stdout, img, config)
+                print_local(stdin, stdout, img, config)
             }
             KittySupport::Remote => {
                 // print through escape codes
-                print_remote(stdout, img, config)
+                print_remote(stdin, stdout, img, config)
             }
-        }
+        }?;
+
+        finish_placement(stdout, config, result.0)?;
+
+        Ok(result)
     }
 
     // TODO: guess_format() here in order to treat PNGs specially (f=100).
     // Also, maybe get channel count and use f=24 or f=32 accordingly.
     // fn print_from_file(&self, filename: &str, config: &Config) -> ViuResult<(u32, u32)> {}
+}
+
+fn finish_placement(stdout: &mut impl Write, config: &Config, width: u32) -> ViuResult {
+    // iTerm2 moves below the image but leaves the cursor in the image's rightmost column
+    // or just past it. Return to the first column without adding a blank line.
+    if is_iterm_terminal() {
+        write!(stdout, "\r")?;
+        return Ok(());
+    }
+
+    // Kitty wraps to the next line when the image reaches the right edge.
+    // See <https://github.com/atanunq/viuer/pull/90#discussion_r2557013728>
+    let (term_w, _) = terminal_size();
+    if config.x + (width as u16) < term_w {
+        writeln!(stdout)?;
+    }
+
+    Ok(())
 }
 
 #[derive(PartialEq, Eq, Copy, Clone)]
@@ -54,29 +94,115 @@ pub enum KittySupport {
     Remote,
 }
 
-// Check if Kitty protocol can be used
+/// Check if Kitty protocol can be used
 fn check_kitty_support() -> KittySupport {
-    if let Ok(term) = std::env::var("TERM") {
-        if term.contains("kitty") || term.contains("ghostty") {
-            if has_local_support().is_ok() {
-                return KittySupport::Local;
-            }
+    // Keep raw mode active across both queries so their replies are never echoed.
+    let Ok(_raw_mode) = RawModeGuard::new() else {
+        return KittySupport::None;
+    };
 
-            return KittySupport::Remote;
+    let mut stdout = std::io::stdout();
+    let term = Term::stdout();
+
+    // first check if kitty protocol base-line(inline images / remote) is available
+    if has_remote_support(&term, &mut stdout).is_ok() {
+        // then test if the current terminal supports reading from a file(local) (for example this is not possible via ssh)
+        if has_local_support(&term, &mut stdout).is_ok() {
+            return KittySupport::Local;
         }
+
+        return KittySupport::Remote;
     }
+
     KittySupport::None
 }
 
-// Query the terminal whether it can display an image from a file
-fn has_local_support() -> ViuResult {
+/// Close the temporary file that was created, filtering out [`NotFound`](ErrorKind::NotFound) errors.
+fn close_tmp_file(temp_file: NamedTempFile) -> ViuResult {
+    // Explicitly clean up when finished with the file because destructor, OS and Kitty are not deterministic.
+    if let Err(err) = temp_file.close() {
+        // Proper Kitty terminals *will delete* the file after fully reading it, if it is in a known temporary directory
+        // so we dont want to error if the file does not exist anymore
+        if err.kind() != ErrorKind::NotFound {
+            return Err(err.into());
+        }
+    }
+
+    Ok(())
+}
+
+/// Send & Wait for the DSR(Device Status Report) query.
+fn wait_for_dsr(stdin: &impl ReadKey, stdout: &mut impl Write) -> ViuResult {
+    write!(stdout, "\x1b[5n")?;
+    stdout.flush()?;
+
+    let mut response = Vec::new();
+
+    while let Ok(key) = stdin.read_key() {
+        // Stop if there is no usable input, for example when stdin is not a terminal.
+        let should_break = key == Key::Unknown;
+        response.push(key);
+        // Reconstruct keys before checking, since the CSI response may be split across reads.
+        if should_break || terminal_text(&response).ends_with(DSR_RESPONSE_END) {
+            break;
+        }
+    }
+
+    // Only the expected DSR reply means the terminal has finished reading the image file.
+    if terminal_text(&response) == DSR_RESPONSE_END {
+        return Ok(());
+    }
+
+    Err(ViuError::KittyResponse(response))
+}
+
+/// Query the terminal whether it can display inline images (the kitty image protocol base-line)
+fn has_remote_support(stdin: &impl ReadKey, stdout: &mut impl Write) -> ViuResult {
+    // send the query
+    write!(
+        stdout,
+        // First query send a query for kitty image protocol
+        "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\",
+    )?;
+    // Then, send "primary device attributes" as a fall-back if kitty protocol is not supported.
+    // This is practically implemented in all terminals and prevents a infinite loop if kitty is not supported.
+    write!(stdout, "\x1b[c")?;
+    stdout.flush()?;
+
+    let mut response = Vec::new();
+
+    while let Ok(key) = stdin.read_key() {
+        let should_break = key == Key::Unknown;
+        response.push(key);
+        let text = terminal_text(&response);
+        if should_break || (text.contains("\x1b[?") && text.ends_with('c')) {
+            break;
+        }
+    }
+
+    let response_text = terminal_text(&response);
+    let kitty_ok_response = format!("\x1b_Gi=31;OK{KITTY_RESPONSE_END}");
+    if response_text.contains(&kitty_ok_response) {
+        return Ok(());
+    }
+
+    Err(ViuError::KittyResponse(response))
+}
+
+/// Query the terminal whether it can display an image from a file.
+///
+/// Note that this function expects at least the base-line kitty support.
+/// If this function is run first, this could lead to a infinite loop if kitty is not supported.
+/// Run [`has_remote_support`] first and only run this function if that returns `Ok`.
+fn has_local_support(stdin: &impl ReadKey, stdout: &mut impl Write) -> ViuResult {
     // create a temp file that will hold a 1x1 image
     let x = image::RgbaImage::new(1, 1);
     let raw_img = x.as_raw();
     let temp_file = store_in_tmp_file(raw_img)?;
 
     // send the query
-    print!(
+    write!(
+        stdout,
         // t=t tells Kitty it's reading from a temp file and will attempt to delete if afterwards
         "\x1b_Gi=31,s=1,v=1,a=q,t=t;{}\x1b\\",
         general_purpose::STANDARD.encode(
@@ -85,43 +211,34 @@ fn has_local_support() -> ViuResult {
                 .to_str()
                 .ok_or_else(|| ViuError::Io(Error::other("Could not convert path to &str")))?
         )
-    );
-    std::io::stdout().flush()?;
+    )?;
+    stdout.flush()?;
 
-    // collect Kitty's response after the query
-    let term = Term::stdout();
     let mut response = Vec::new();
 
-    while let Ok(key) = term.read_key() {
-        // The response will end with Esc('x1b'), followed by Backslash('\').
-        // Also, break if the Unknown key is found, which is returned when we're not in a tty
-        let should_break = key == Key::UnknownEscSeq(vec!['\\']) || key == Key::Unknown;
+    while let Ok(key) = stdin.read_key() {
+        let should_break = key == Key::Unknown;
         response.push(key);
-        if should_break {
+        if should_break || terminal_text(&response).contains(KITTY_RESPONSE_END) {
             break;
         }
     }
 
-    // Explicitly clean up when finished with the file because destructor, OS and Kitty are not deterministic.
-    temp_file.close()?;
+    close_tmp_file(temp_file)?;
 
-    // Kitty response should end with these 3 Keys if it was successful
-    let expected = [
-        Key::Char('O'),
-        Key::Char('K'),
-        Key::UnknownEscSeq(vec!['\\']),
-    ];
-
-    if response.len() >= expected.len() && response[response.len() - 3..] == expected {
+    let response_text = terminal_text(&response);
+    let kitty_ok_response = format!("\x1b_Gi=31;OK{KITTY_RESPONSE_END}");
+    if response_text.contains(&kitty_ok_response) {
         return Ok(());
     }
 
     Err(ViuError::KittyResponse(response))
 }
 
-// Print with kitty graphics protocol through a temp file
+/// Print with kitty graphics protocol through a temp file
 // TODO: try with kitty's supported compression
 fn print_local(
+    stdin: &impl ReadKey,
     stdout: &mut impl Write,
     img: &image::DynamicImage,
     config: &Config,
@@ -134,7 +251,7 @@ fn print_local(
 
     // get the desired width and height
     let (w, h) = find_best_fit(
-        img,
+        img.dimensions(),
         config.width,
         config.height,
         config.preserve_aspect_ratio,
@@ -154,18 +271,20 @@ fn print_local(
                 .ok_or_else(|| ViuError::Io(Error::other("Could not convert path to &str")))?
         )
     )?;
-    writeln!(stdout)?;
     stdout.flush()?;
 
-    // Explicitly clean up when finished with the file because destructor, OS and Kitty are not deterministic.
-    temp_file.close()?;
+    // prevent race condition of removing the file before the terminal is finished reading it.
+    wait_for_dsr(stdin, stdout)?;
+
+    close_tmp_file(temp_file)?;
 
     Ok((w, h))
 }
 
-// Print with escape codes
+/// Print with escape codes
 // TODO: try compression
 fn print_remote(
+    _stdin: &impl ReadKey,
     stdout: &mut impl Write,
     img: &image::DynamicImage,
     config: &Config,
@@ -178,22 +297,26 @@ fn print_remote(
     adjust_offset(stdout, config)?;
 
     let (w, h) = find_best_fit(
-        img,
+        img.dimensions(),
         config.width,
         config.height,
         config.preserve_aspect_ratio,
     );
 
     let first_chunk: String = iter.by_ref().take(4096).collect();
+    // m=0 finishes the transfer, even when the entire image fits in the first chunk.
+    let more_chunks = u8::from(iter.peek().is_some());
 
-    // write the first chunk, which describes the image
+    // q=2 suppresses replies. Set it on every chunk because iTerm2 can reply
+    // to the final chunk even when the first already requested silence.
     write!(
         stdout,
-        "\x1b_Gf=32,a=T,t=d,s={},v={},c={},r={},m=1;{}\x1b\\",
+        "\x1b_Gf=32,a=T,t=d,q=2,s={},v={},c={},r={},m={};{}\x1b\\",
         img.width(),
         img.height(),
         w,
         h,
+        more_chunks,
         first_chunk
     )?;
 
@@ -201,15 +324,14 @@ fn print_remote(
     while iter.peek().is_some() {
         let chunk: String = iter.by_ref().take(4096).collect();
         let m = if iter.peek().is_some() { 1 } else { 0 };
-        write!(stdout, "\x1b_Gm={};{}\x1b\\", m, chunk)?;
+        write!(stdout, "\x1b_Gm={},q=2;{}\x1b\\", m, chunk)?;
     }
-    writeln!(stdout)?;
     stdout.flush()?;
     Ok((w, h))
 }
 
-// Create a file in temporary dir and write the byte slice to it.
-// The NamedTempFile will be deleted once it goes out of scope.
+/// Create a file in temporary dir and write the byte slice to it.
+/// The NamedTempFile will be deleted once it goes out of scope.
 fn store_in_tmp_file(buf: &[u8]) -> std::result::Result<NamedTempFile, ViuError> {
     let mut tmpfile = tempfile::Builder::new()
         .prefix(TEMP_FILE_PREFIX)
@@ -223,6 +345,8 @@ fn store_in_tmp_file(buf: &[u8]) -> std::result::Result<NamedTempFile, ViuError>
 
 #[cfg(test)]
 mod tests {
+    use crate::printer::TestKeys;
+
     use super::*;
     use image::{DynamicImage, GenericImage};
 
@@ -236,11 +360,19 @@ mod tests {
         };
 
         let mut vec = Vec::new();
-        assert_eq!(print_local(&mut vec, &img, &config).unwrap(), (40, 13));
+
+        let test_data = [Key::UnknownEscSeq(vec!['[', '0', 'n'])];
+        let test_response = TestKeys::new(&test_data);
+
+        assert_eq!(
+            print_local(&test_response, &mut vec, &img, &config).unwrap(),
+            (40, 13)
+        );
         let result = std::str::from_utf8(&vec).unwrap();
 
         assert!(result.starts_with("\x1b[4;5H\x1b_Gf=32,s=40,v=25,c=40,r=13,a=T,t=t;"));
-        assert!(result.ends_with("\x1b\\\n"));
+        assert!(result.ends_with("\x1b\\\x1b[5n"));
+        assert!(test_response.reached_end());
     }
 
     #[test]
@@ -251,16 +383,211 @@ mod tests {
         let config = Config {
             x: 2,
             y: 5,
+            protocol: Some(Protocol::Kitty),
             ..Default::default()
         };
 
         let mut vec = Vec::new();
-        assert_eq!(print_remote(&mut vec, &img, &config).unwrap(), (1, 1));
+
+        let test_data = [];
+        let test_response = TestKeys::new(&test_data);
+
+        assert_eq!(
+            KittyPrinter
+                .print(&test_response, &mut vec, &img, &config)
+                .unwrap(),
+            (1, 1)
+        );
         let result = std::str::from_utf8(&vec).unwrap();
 
         assert_eq!(
-            result,
-            "\x1b[6;3H\x1b_Gf=32,a=T,t=d,s=1,v=2,c=1,r=1,m=1;AAAAAAIEBgg=\x1b\\\n"
+            result.trim_end_matches(['\r', '\n']),
+            "\x1b[6;3H\x1b_Gf=32,a=T,t=d,q=2,s=1,v=2,c=1,r=1,m=0;AAAAAAIEBgg=\x1b\\"
         );
+        assert!(test_response.reached_end());
+    }
+
+    #[test]
+    fn test_print_remote_suppresses_replies_on_continuation_chunks() {
+        let img = DynamicImage::new_rgba8(32, 32);
+        let mut output = Vec::new();
+        print_remote(&TestKeys::new(&[]), &mut output, &img, &Config::default()).unwrap();
+
+        let result = std::str::from_utf8(&output).unwrap();
+        assert!(result.contains("\x1b_Gf=32,a=T,t=d,q=2,"));
+        assert!(result.contains("\x1b_Gm=0,q=2;"));
+    }
+
+    #[test]
+    fn test_kitty_supported_remote_and_local() {
+        // output collected on kitty 0.42.2
+
+        // test kitty protocol support
+        let mut stdout = Vec::new();
+
+        let test_data = [
+            Key::UnknownEscSeq(vec!['_']),
+            Key::Char('G'),
+            Key::Char('i'),
+            Key::Char('='),
+            Key::Char('3'),
+            Key::Char('1'),
+            Key::Char(';'),
+            Key::Char('O'),
+            Key::Char('K'),
+            Key::UnknownEscSeq(vec!['\\']),
+            Key::UnknownEscSeq(vec!['[', '?', '6']),
+            Key::Char('2'),
+            Key::Char(';'),
+            Key::Char('5'),
+            Key::Char('2'),
+            Key::Char(';'),
+            Key::Char('c'),
+        ];
+        let test_response = TestKeys::new(&test_data);
+
+        has_remote_support(&test_response, &mut stdout).unwrap();
+        let result = std::str::from_utf8(&stdout).unwrap();
+
+        assert_eq!(result, "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
+        assert!(test_response.reached_end());
+
+        stdout.clear();
+
+        // test kitty local protocol support
+        let mut stdout = Vec::new();
+
+        let test_data = [
+            Key::UnknownEscSeq(vec!['_']),
+            Key::Char('G'),
+            Key::Char('i'),
+            Key::Char('='),
+            Key::Char('3'),
+            Key::Char('1'),
+            Key::Char(';'),
+            Key::Char('O'),
+            Key::Char('K'),
+            Key::UnknownEscSeq(vec!['\\']),
+        ];
+        let test_response = TestKeys::new(&test_data);
+
+        has_local_support(&test_response, &mut stdout).unwrap();
+        let result = std::str::from_utf8(&stdout).unwrap();
+
+        assert!(result.starts_with("\x1b_Gi=31,s=1,v=1,a=q,t=t;"));
+        assert!(result.ends_with("\x1b\\"));
+        assert!(test_response.reached_end());
+    }
+
+    #[test]
+    fn test_remote_support_tmux() {
+        // output collected on tmux 3.5_a (kitty & Konsole)
+
+        // test kitty protocol support
+        let mut stdout = Vec::new();
+
+        let test_data = [
+            Key::UnknownEscSeq(vec!['[', '?', '1']),
+            Key::Char(';'),
+            Key::Char('2'),
+            Key::Char(';'),
+            Key::Char('4'),
+            Key::Char('c'),
+        ];
+        let test_response = TestKeys::new(&test_data);
+
+        has_remote_support(&test_response, &mut stdout).unwrap_err();
+        let result = std::str::from_utf8(&stdout).unwrap();
+
+        assert_eq!(result, "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
+        assert!(test_response.reached_end());
+    }
+
+    #[test]
+    fn test_kitty_supported_but_not_local() {
+        // output collected on konsole 25.08.1
+
+        // test kitty protocol support
+        let mut stdout = Vec::new();
+
+        let test_data = [
+            Key::UnknownEscSeq(vec!['_']),
+            Key::Char('G'),
+            Key::Char('i'),
+            Key::Char('='),
+            Key::Char('3'),
+            Key::Char('1'),
+            Key::Char(';'),
+            Key::Char('O'),
+            Key::Char('K'),
+            Key::UnknownEscSeq(vec!['\\']),
+            Key::UnknownEscSeq(vec!['[', '?', '6']),
+            Key::Char('2'),
+            Key::Char(';'),
+            Key::Char('1'),
+            Key::Char(';'),
+            Key::Char('4'),
+            Key::Char('c'),
+        ];
+        let test_response = TestKeys::new(&test_data);
+
+        has_remote_support(&test_response, &mut stdout).unwrap();
+        let result = std::str::from_utf8(&stdout).unwrap();
+
+        assert_eq!(result, "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
+        assert!(test_response.reached_end());
+
+        stdout.clear();
+
+        // test kitty local protocol support
+        let mut stdout = Vec::new();
+
+        let test_data = [
+            Key::UnknownEscSeq(vec!['_']),
+            Key::Char('G'),
+            Key::Char('i'),
+            Key::Char('='),
+            Key::Char('3'),
+            Key::Char('1'),
+            Key::Char(';'),
+            Key::Char('E'),
+            Key::Char('N'),
+            Key::Char('O'),
+            Key::Char('T'),
+            Key::Char('S'),
+            Key::Char('U'),
+            Key::Char('P'),
+            Key::Char('P'),
+            Key::Char('O'),
+            Key::Char('R'),
+            Key::Char('T'),
+            Key::Char('E'),
+            Key::Char('D'),
+            Key::Char(':'),
+            Key::UnknownEscSeq(vec!['\\']),
+        ];
+        let test_response = TestKeys::new(&test_data);
+
+        has_local_support(&test_response, &mut stdout).unwrap_err();
+        let result = std::str::from_utf8(&stdout).unwrap();
+
+        assert!(result.starts_with("\x1b_Gi=31,s=1,v=1,a=q,t=t;"));
+        assert!(result.ends_with("\x1b\\"));
+        assert!(test_response.reached_end());
+    }
+
+    #[test]
+    fn test_no_kitty_support() {
+        let mut stdout = Vec::new();
+
+        // only the "primary device attributes"
+        let test_data = [Key::UnknownEscSeq(['[', '?', '6'].into()), Key::Char('c')];
+        let test_response = TestKeys::new(&test_data);
+
+        has_remote_support(&test_response, &mut stdout).unwrap_err();
+        let result = std::str::from_utf8(&stdout).unwrap();
+
+        assert_eq!(result, "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
+        assert!(test_response.reached_end());
     }
 }
