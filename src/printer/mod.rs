@@ -234,9 +234,9 @@ fn fit_to_window(
     let columns = u32::from(window.columns);
     let (max_width, max_height) = match (width, height) {
         (Some(w), Some(h)) => (w, h),
-        // Pass explicit widths through even if a terminal may scale them down.
+        // A single explicit dimension does not constrain the other to the window.
         (Some(w), None) => (w, u32::MAX),
-        (None, Some(h)) => (columns, h),
+        (None, Some(h)) => (img_width, h),
         // Leave one row for the next prompt when fitting to the window.
         (None, None) => (columns, u32::from((window.rows - 1).max(1))),
     };
@@ -460,7 +460,27 @@ mod tests {
         );
         assert_eq!(fit_to_window(image_size, None, Some(10), &window), (49, 10));
 
-        assert_eq!(fit_to_window((320, 80), None, Some(10), &window), (80, 9));
+        assert_eq!(fit_to_window((320, 80), None, Some(10), &window), (98, 10));
+    }
+
+    #[test]
+    fn fit_with_one_explicit_dimension_can_exceed_the_window() {
+        let image_size = (400, 400);
+        let window = WindowSize {
+            columns: 80,
+            rows: 24,
+            width: 800,
+            height: 480,
+        };
+
+        assert_eq!(
+            fit_to_window(image_size, None, Some(100), &window),
+            (200, 100)
+        );
+        assert_eq!(
+            fit_to_window(image_size, Some(200), None, &window),
+            (200, 100)
+        );
     }
 
     #[test]
