@@ -1,6 +1,24 @@
 use console::{Key, Term};
 use std::io;
 
+pub(crate) const DSR_QUERY: &str = "\x1b[5n";
+pub(crate) const DSR_REPLY: &str = "\x1b[0n";
+
+// The status reply can be grouped into one key or split across several keys.
+pub(crate) fn read_through_dsr(stdin: &impl ReadKey) -> (String, Vec<Key>) {
+    let mut keys = Vec::new();
+    let mut text = String::new();
+    while let Ok(key) = stdin.read_key() {
+        let unknown = key == Key::Unknown;
+        keys.push(key);
+        text = terminal_text(&keys);
+        if unknown || text.ends_with(DSR_REPLY) {
+            break;
+        }
+    }
+    (text, keys)
+}
+
 // Keep terminal echo disabled across a whole query, not just one key read.
 pub(crate) struct RawModeGuard;
 

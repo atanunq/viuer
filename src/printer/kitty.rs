@@ -1,6 +1,8 @@
 use super::iterm::is_iterm_terminal;
 use crate::error::{ViuError, ViuResult};
-use crate::printer::read_key::{terminal_text, RawModeGuard};
+use crate::printer::read_key::{
+    read_through_dsr, terminal_text, RawModeGuard, DSR_QUERY, DSR_REPLY,
+};
 use crate::printer::{adjust_offset, find_best_fit, Printer, ReadKey};
 use crate::utils::terminal_size;
 use crate::{Config, Protocol};
@@ -16,8 +18,6 @@ use tempfile::NamedTempFile;
 pub struct KittyPrinter;
 
 const TEMP_FILE_PREFIX: &str = ".tty-graphics-protocol.viuer.";
-// DSR response: CSI 0 n, as specified by the terminal device-status-report protocol.
-const DSR_RESPONSE_END: &str = "\x1b[0n";
 // Kitty replies terminate with ST (ESC backslash), per the Kitty graphics protocol.
 const KITTY_RESPONSE_END: &str = "\x1b\\";
 static KITTY_SUPPORT: LazyLock<KittySupport> = LazyLock::new(check_kitty_support);
@@ -133,23 +133,12 @@ fn close_tmp_file(temp_file: NamedTempFile) -> ViuResult {
 
 /// Send & Wait for the DSR(Device Status Report) query.
 fn wait_for_dsr(stdin: &impl ReadKey, stdout: &mut impl Write) -> ViuResult {
-    write!(stdout, "\x1b[5n")?;
+    write!(stdout, "{DSR_QUERY}")?;
     stdout.flush()?;
 
-    let mut response = Vec::new();
-
-    while let Ok(key) = stdin.read_key() {
-        // Stop if there is no usable input, for example when stdin is not a terminal.
-        let should_break = key == Key::Unknown;
-        response.push(key);
-        // Reconstruct keys before checking, since the CSI response may be split across reads.
-        if should_break || terminal_text(&response).ends_with(DSR_RESPONSE_END) {
-            break;
-        }
-    }
-
+    let (text, response) = read_through_dsr(stdin);
     // Only the expected DSR reply means the terminal has finished reading the image file.
-    if terminal_text(&response) == DSR_RESPONSE_END {
+    if text == DSR_REPLY {
         return Ok(());
     }
 

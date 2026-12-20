@@ -1,9 +1,9 @@
 use crate::error::ViuResult;
-use crate::printer::read_key::RawModeGuard;
+use crate::printer::read_key::{read_through_dsr, RawModeGuard, DSR_QUERY, DSR_REPLY};
 use crate::printer::{adjust_offset, find_best_fit, Printer, ReadKey};
-use crate::{Config, ViuError};
+use crate::Config;
 use base64::{engine::general_purpose, Engine};
-use console::{Key, Term};
+use console::Term;
 use image::{DynamicImage, GenericImageView, ImageEncoder};
 use std::io::Write;
 use std::sync::LazyLock;
@@ -41,8 +41,6 @@ impl Printer for iTermPrinter {
         img: &DynamicImage,
         config: &Config,
     ) -> ViuResult<(u32, u32)> {
-        // DEBUG: REMOVE THIS BEFORE MERGE
-        eprintln!("using iterm");
         let (width, height) = img.dimensions();
 
         // Transform the dynamic image to a PNG which can be given directly to iTerm
@@ -105,150 +103,31 @@ fn print_buffer(
     Ok((w, h))
 }
 
-const ITERM_CAP_REPLY_SIZE: usize = "1337;Capabilities=".len();
-
-/// Check if the terminal supports "iterm2 inline image protocol" by querying capabilities.
-///
-/// This function is based on what is written in <https://iterm2.com/feature-reporting/> and <https://gitlab.com/gnachman/iterm2/-/issues/10236>.
-fn has_iterm_support_capabilities(stdout: &mut impl Write, stdin: &impl ReadKey) -> ViuResult {
-    // send the query
-    write!(
-        stdout,
-        // Query iterm2 capabilities https://iterm2.com/feature-reporting/
-        "\x1b]1337;Capabilities\x1b\\"
-    )?;
-    // send extra "Device Status Report (DSR)" which practically all terminals respond to, to avoid infinitely blocking if not replied to the query above
-    // see https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h3-Functions-using-CSI-_-ordered-by-the-final-character_s_
-    write!(stdout, "\x1b[5n")?;
-
+fn query_iterm(
+    stdin: &impl ReadKey,
+    stdout: &mut impl Write,
+    query: &str,
+) -> ViuResult<Option<String>> {
+    // The DSR marks the end of the reply even if the terminal ignores the OSC query.
+    // Reading still depends on the terminal answering the DSR.
+    write!(stdout, "\x1b]1337;{query}\x1b\\{DSR_QUERY}")?;
     stdout.flush()?;
 
-    let mut response = Vec::new();
-
-    let end_seq = Key::UnknownEscSeq(vec!['[', '0', 'n']);
-
-    while let Ok(key) = stdin.read_key() {
-        // The response will end with the reply to "\x1b[5n", which is "\x1b[0n"
-        // Also, break if the Unknown key is found, which is returned when we're not in a tty
-        let should_break = key == end_seq || key == Key::Unknown;
-        response.push(key);
-        if should_break {
-            break;
-        }
-    }
-
-    // DEBUG: REMOVE THIS BEFORE MERGE
-    eprintln!("Iterm2 Response Capabilities: {:#?}", response);
-
-    // no response to the "Capabilities" query, or pre-maturely ended without the DSR
-    if response.last() != Some(&end_seq) || response.len() < ITERM_CAP_REPLY_SIZE + 1/* ST */ + 1
-    /* END SEQ */
-    {
-        return Err(ViuError::ItermResponse(response));
-    }
-
-    // The response format *should* be "\x1b]1337;Capabilities=" followed by FEATURES and finally end with "\x1b\\"(ESC \).
-    // FEATURES have the format for Capital letter, followed by none or more lowercase letteres, followed by none or more digits
-    // repeated without any delimiter.
-    // We only care about the "FILE" feature, which has simply just "F"
-
-    // remove the "intro" and the ST(stop) and the DSR from the search
-    let trunc_response = &response[ITERM_CAP_REPLY_SIZE..=response.len() - 2];
-
-    if trunc_response.contains(&Key::Char('F')) {
-        return Ok(());
-    }
-
-    Err(ViuError::ItermResponse(response))
-}
-
-const ITERM_CELL_REPLY_SIZE: usize = "1337;ReportCellSize=".len();
-
-/// Check if the terminal liekly supports "iterm2 inline image protocol" by querying ReportCellSize.
-///
-/// This function is based on what is written in <https://iterm2.com/documentation-escape-codes.html#report-cell-size> and <https://github.com/atanunq/viuer/pull/88>.
-fn has_iterm_support_reportcellsize(stdout: &mut impl Write, stdin: &impl ReadKey) -> ViuResult {
-    // send the query
-    write!(
-        stdout,
-        // Query iterm2 ReportCellSize https://iterm2.com/documentation-escape-codes.html#report-cell-size
-        "\x1b]1337;ReportCellSize\x1b\\"
-    )?;
-    // send extra "Device Status Report (DSR)" which practically all terminals respond to, to avoid infinitely blocking if not replied to the query above
-    // see https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h3-Functions-using-CSI-_-ordered-by-the-final-character_s_
-    write!(stdout, "\x1b[5n")?;
-
-    stdout.flush()?;
-
-    let mut response = Vec::new();
-
-    let end_seq = Key::UnknownEscSeq(vec!['[', '0', 'n']);
-
-    while let Ok(key) = stdin.read_key() {
-        // The response will end with the reply to "\x1b[5n", which is "\x1b[0n"
-        // Also, break if the Unknown key is found, which is returned when we're not in a tty
-        let should_break = key == end_seq || key == Key::Unknown;
-        response.push(key);
-        if should_break {
-            break;
-        }
-    }
-
-    // DEBUG: REMOVE THIS BEFORE MERGE
-    eprintln!("Iterm2 Response ReportCellSize: {:#?}", response);
-
-    // no response to the "Capabilities" query, or pre-maturely ended without the DSR
-    if response.last() != Some(&end_seq) || response.len() < ITERM_CELL_REPLY_SIZE + 1/* ST */ + 1
-    /* END SEQ */
-    {
-        return Err(ViuError::ItermResponse(response));
-    }
-
-    // Check if the response we got actually contains the correct response (we only check the echo name)
-    const EXPECTED_RESPONSE: &str = "ReportCellSize";
-
-    let mut chars = EXPECTED_RESPONSE.chars().peekable();
-    let mut consumed: usize = 0;
-
-    // Check each key in the response and try to exhaust the "chars" iter, which will indicate the full response is available
-    for key in &response {
-        if chars.peek().map(|v| Key::Char(*v)).as_ref() == Some(key) {
-            let _ = chars.next();
-            consumed += 1;
-        } else if consumed != 0 {
-            // we hit something not in the correct sequence, so we break here
-            // for example we hit "ReportVariable" where we want to stop at "V" instead of trying to continue
-            break;
-        }
-    }
-
-    if chars.next().is_none() {
-        return Ok(());
-    }
-
-    Err(ViuError::ItermResponse(response))
+    let (response, _) = read_through_dsr(stdin);
+    let prefix = format!("\x1b]1337;{query}=");
+    let payload = response
+        .strip_suffix(DSR_REPLY)
+        .and_then(|reply| reply.strip_prefix(&prefix))
+        .and_then(|reply| {
+            reply
+                .strip_suffix("\x1b\\")
+                .or_else(|| reply.strip_suffix('\x07'))
+        });
+    Ok(payload.map(str::to_owned))
 }
 
 /// Check if the iTerm protocol can be used
 fn check_iterm_support() -> bool {
-    let term = Term::stdout();
-    if term.is_term() {
-        // Keep terminal replies from being echoed while the probes are read.
-        if let Ok(_raw_mode) = RawModeGuard::new() {
-            let mut stdout = std::io::stdout();
-            if has_iterm_support_capabilities(&mut stdout, &term).is_ok() {
-                // DEBUG: REMOVE THIS BEFORE MERGE
-                eprintln!("Capabilities OK");
-                return true;
-            }
-            if has_iterm_support_reportcellsize(&mut stdout, &term).is_ok() {
-                // DEBUG: REMOVE THIS BEFORE MERGE
-                eprintln!("ReportCellSize OK");
-                return true;
-            }
-        }
-    }
-
     if is_iterm_terminal() {
         return true;
     }
@@ -276,7 +155,32 @@ fn check_iterm_support() -> bool {
         }
     }
 
-    false
+    // If it's an unknown terminal, ask for capabilities
+    probe_iterm_support()
+}
+
+/// Probe terminals that aren't recognized by their environment variables.
+///
+/// See [Terminal Feature Reporting](https://iterm2.com/feature-reporting/) for
+/// `Capabilities` and [Report Cell Size](https://iterm2.com/documentation-escape-codes.html#report-cell-size)
+/// for the fallback query.
+fn probe_iterm_support() -> bool {
+    let term = Term::stdout();
+    if !term.is_term() {
+        return false;
+    }
+
+    // Keep terminal replies from being echoed while the probes are read.
+    let Ok(_raw_mode) = RawModeGuard::new() else {
+        return false;
+    };
+
+    let mut stdout = std::io::stdout();
+    // ReportCellSize is a fallback heuristic for terminals without Capabilities.
+    query_iterm(&term, &mut stdout, "Capabilities")
+        .is_ok_and(|reply| reply.is_some_and(|features| features.contains('F')))
+        || query_iterm(&term, &mut stdout, "ReportCellSize")
+            .is_ok_and(|reply| reply.is_some_and(|size| !size.is_empty()))
 }
 
 #[cfg(test)]
@@ -284,6 +188,7 @@ mod tests {
     use crate::printer::TestKeys;
 
     use super::*;
+    use console::Key;
     use image::GenericImage;
 
     #[test]
@@ -331,47 +236,21 @@ mod tests {
     #[test]
     fn capabilities_iterm2_should_reply() {
         let mut vec = Vec::new();
-
-        let test_data = [
-            // intro
-            Key::UnknownEscSeq(vec![']']), // TODO: is this actually returning that, or differently? i dont know how "console" handles OSC
-            Key::Char('1'),
-            Key::Char('3'),
-            Key::Char('3'),
-            Key::Char('7'),
-            Key::Char(';'),
-            Key::Char('C'),
-            Key::Char('a'),
-            Key::Char('p'),
-            Key::Char('a'),
-            Key::Char('b'),
-            Key::Char('i'),
-            Key::Char('l'),
-            Key::Char('i'),
-            Key::Char('t'),
-            Key::Char('i'),
-            Key::Char('e'),
-            Key::Char('s'),
-            Key::Char('='),
-            // actual features (not actual features except "F")
-            Key::Char('T'),
-            Key::Char('3'),
-            Key::Char('L'),
-            Key::Char('r'),
-            // maybe more
-            Key::Char('F'),
-            Key::Char('S'),
-            Key::Char('x'),
-            // ST
+        let mut test_data = vec![Key::UnknownEscSeq(vec![']'])];
+        test_data.extend("1337;Capabilities=T3LrFSx".chars().map(Key::Char));
+        test_data.extend([
             Key::UnknownEscSeq(vec!['\\']),
-            // DSR
-            Key::UnknownEscSeq(vec!['[', '0', 'n']),
-        ];
+            Key::UnknownEscSeq(vec!['[']),
+            Key::Char('0'),
+            Key::Char('n'),
+        ]);
         let test_response = TestKeys::new(&test_data);
 
         assert_eq!(
-            has_iterm_support_capabilities(&mut vec, &test_response).unwrap(),
-            ()
+            query_iterm(&test_response, &mut vec, "Capabilities")
+                .unwrap()
+                .as_deref(),
+            Some("T3LrFSx")
         );
         let stdout = std::str::from_utf8(&vec).unwrap();
 
@@ -380,7 +259,7 @@ mod tests {
     }
 
     #[test]
-    fn capabilites_should_handle_no_reply() {
+    fn capabilities_should_handle_no_reply() {
         let mut vec = Vec::new();
 
         let test_data = [
@@ -389,7 +268,10 @@ mod tests {
         ];
         let test_response = TestKeys::new(&test_data);
 
-        assert!(has_iterm_support_capabilities(&mut vec, &test_response).is_err());
+        assert_eq!(
+            query_iterm(&test_response, &mut vec, "Capabilities").unwrap(),
+            None
+        );
         let stdout = std::str::from_utf8(&vec).unwrap();
 
         assert_eq!(stdout, "\x1b]1337;Capabilities\x1b\\\x1b[5n");
@@ -401,48 +283,16 @@ mod tests {
         // output captured on konsole 25.08.1
         let mut vec = Vec::new();
 
-        let test_data = [
-            // intro
-            Key::UnknownEscSeq(vec![']']),
-            Key::Char('1'),
-            Key::Char('3'),
-            Key::Char('3'),
-            Key::Char('7'),
-            Key::Char(';'),
-            Key::Char('R'),
-            Key::Char('e'),
-            Key::Char('p'),
-            Key::Char('o'),
-            Key::Char('r'),
-            Key::Char('t'),
-            Key::Char('C'),
-            Key::Char('e'),
-            Key::Char('l'),
-            Key::Char('l'),
-            Key::Char('S'),
-            Key::Char('i'),
-            Key::Char('z'),
-            Key::Char('e'),
-            Key::Char('='),
-            // actual response
-            Key::Char('1'),
-            Key::Char('5'),
-            Key::Char('.'),
-            Key::Char('0'),
-            Key::Char(';'),
-            Key::Char('1'),
-            Key::Char('.'),
-            Key::Char('0'),
-            // BEL / Bell
-            Key::Char('\x07'),
-            // DSR
-            Key::UnknownEscSeq(vec!['[', '0', 'n']),
-        ];
+        let mut test_data = vec![Key::UnknownEscSeq(vec![']'])];
+        test_data.extend("1337;ReportCellSize=15.0;1.0\x07".chars().map(Key::Char));
+        test_data.push(Key::UnknownEscSeq(vec!['[', '0', 'n']));
         let test_response = TestKeys::new(&test_data);
 
         assert_eq!(
-            has_iterm_support_reportcellsize(&mut vec, &test_response).unwrap(),
-            ()
+            query_iterm(&test_response, &mut vec, "ReportCellSize")
+                .unwrap()
+                .as_deref(),
+            Some("15.0;1.0")
         );
         let stdout = std::str::from_utf8(&vec).unwrap();
 
@@ -460,7 +310,10 @@ mod tests {
         ];
         let test_response = TestKeys::new(&test_data);
 
-        assert!(has_iterm_support_reportcellsize(&mut vec, &test_response).is_err());
+        assert_eq!(
+            query_iterm(&test_response, &mut vec, "ReportCellSize").unwrap(),
+            None
+        );
         let stdout = std::str::from_utf8(&vec).unwrap();
 
         assert_eq!(stdout, "\x1b]1337;ReportCellSize\x1b\\\x1b[5n");

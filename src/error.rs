@@ -16,8 +16,6 @@ pub enum ViuError {
     KittyResponse(Vec<console::Key>),
     /// Kitty protocol not supported
     KittyNotSupported,
-    /// Unexpected response to an iTerm2 capability query
-    ItermResponse(Vec<console::Key>),
     /// Error while printing with Sixel
     #[cfg(feature = "icy_sixel")]
     IcySixelError(String),
@@ -61,7 +59,6 @@ impl std::fmt::Display for ViuError {
             ViuError::Tempfile(e) => write!(f, "Tempfile error: {}", e),
             ViuError::KittyResponse(keys) => write!(f, "Kitty response: {:?}", keys),
             ViuError::KittyNotSupported => write!(f, "Kitty graphics protocol not supported"),
-            ViuError::ItermResponse(keys) => write!(f, "iTerm response: {:?}", keys),
             #[cfg(feature = "icy_sixel")]
             ViuError::IcySixelError(e) => write!(f, "Sixel error: {:?}", e),
             #[cfg(feature = "print-file-svg")]
