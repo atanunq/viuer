@@ -166,18 +166,38 @@ fn find_best_fit(image_size: (u32, u32), width: Option<u32>, height: Option<u32>
         return (w, h);
     }
 
+    let window = window_with_cell_dimensions();
+    find_best_fit_with_window(image_size, width, height, window.as_ref())
+}
+
+fn window_with_cell_dimensions() -> Option<WindowSize> {
     // Keep unit tests independent of the terminal that runs them.
-    let window = if cfg!(test) {
+    if cfg!(test) {
         None
     } else {
         window_size()
             .ok()
             .filter(|size| size.columns > 0 && size.rows > 0 && size.width > 0 && size.height > 0)
-    };
+    }
+}
+
+fn find_best_fit_with_window(
+    image_size: (u32, u32),
+    width: Option<u32>,
+    height: Option<u32>,
+    window: Option<&WindowSize>,
+) -> (u32, u32) {
     match window {
-        Some(window) => fit_to_window(image_size, width, height, &window),
+        Some(window) => fit_to_window(image_size, width, height, window),
         None => fit_without_cell_dimensions(image_size, width, height),
     }
+}
+
+fn cell_dimensions(window: &WindowSize) -> (f64, f64) {
+    (
+        f64::from(window.width) / f64::from(window.columns),
+        f64::from(window.height) / f64::from(window.rows),
+    )
 }
 
 fn fit_to_window(
@@ -197,8 +217,7 @@ fn fit_to_window(
     };
 
     // The size in cells must account for the actual shape of each cell.
-    let cell_width = f64::from(window.width) / f64::from(window.columns);
-    let cell_height = f64::from(window.height) / f64::from(window.rows);
+    let (cell_width, cell_height) = cell_dimensions(window);
     let rows_per_column = f64::from(img_height) * cell_width / (f64::from(img_width) * cell_height);
     let width_limit = f64::from(max_width.min(img_width));
     let width = width_limit.min(f64::from(max_height) / rows_per_column);
@@ -221,9 +240,8 @@ fn fit_without_cell_dimensions(
             let (term_w, term_h) = terminal_size();
             let (w, h) = fit_dimensions(img_width, img_height, term_w as u32, term_h as u32);
 
-            // One less row because two reasons:
-            // - the prompt after executing the command will take a line
-            // - gifs flicker
+            // One less row because the prompt after executing the command will take a line.
+            // Also causes gifs to flicker.
             let h = if h == term_h as u32 { h - 1 } else { h };
             (w, h)
         }

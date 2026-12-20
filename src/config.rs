@@ -42,7 +42,10 @@ pub struct Config {
     /// Use Sixel protocol if the terminal supports it. Defaults to true.
     #[cfg(feature = "icy_sixel")]
     pub use_sixel: bool,
-    /// Resolution multiplier for rasterizing SVG files in [`crate::print_from_file`]. Defaults to 16.
+    /// Horizontal pixels per terminal cell for SVG rasterization. Defaults to 16.
+    ///
+    /// Vertical resolution follows the terminal's reported cell proportions, or a 2:1
+    /// height-to-width ratio when pixel dimensions are unavailable.
     #[cfg(feature = "print-file-svg")]
     pub svg_pixels_per_cell: u8,
 }

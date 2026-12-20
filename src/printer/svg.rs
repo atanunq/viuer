@@ -1,16 +1,14 @@
-use super::find_best_fit;
+use super::{cell_dimensions, find_best_fit_with_window, window_with_cell_dimensions};
 use crate::config::Config;
 use crate::error::{ViuError, ViuResult};
+use crossterm::terminal::WindowSize;
 use image::DynamicImage;
 use std::path::Path;
 
 /// Load an SVG image from a file and convert it to a DynamicImage.
 ///
-/// The resolution (in pixels) is determined based on the config:
-/// - If `config.width` and `config.height` are specified, the SVG will be rendered
-///   at that size (in cells) multiplied by `config.svg_pixels_per_cell`
-/// - If not specified, terminal size is used to determine the target size (in cells)
-///   multiplied by `config.svg_pixels_per_cell`
+/// Fit the SVG to the configured dimensions or available terminal space in cells,
+/// then use `config.svg_pixels_per_cell` to set the rasterization bounds.
 pub(super) fn try_load_svg_image<P: AsRef<Path>>(
     filename: P,
     config: &Config,
@@ -24,6 +22,14 @@ pub(super) fn try_load_svg_image<P: AsRef<Path>>(
         resvg::usvg::Tree::from_data(&svg_data, &opt)?
     };
 
+    rasterize_svg(&tree, config, window_with_cell_dimensions().as_ref())
+}
+
+fn rasterize_svg(
+    tree: &resvg::usvg::Tree,
+    config: &Config,
+    window: Option<&WindowSize>,
+) -> ViuResult<DynamicImage> {
     // The `resvg` crate guesses the SVG size based on `height`, `width` and `viewBox`
     // attributes. If none of them are present (or if just the percentages are present),
     // the SVG size defaults to 100x100.
@@ -31,23 +37,29 @@ pub(super) fn try_load_svg_image<P: AsRef<Path>>(
     // the target size in pixels based on the desired resolution in pixels per cell as well as
     // the desired size in cells (`config.width` and/or `config.height`) or the terminal size.
     let svg_size = tree.size().to_int_size();
-    let (target_width_cells, target_height_cells) = find_best_fit(
+    let (target_width_cells, target_height_cells) = find_best_fit_with_window(
         (svg_size.width(), svg_size.height()),
         config.width,
         config.height,
+        window,
     );
 
-    // Determine the image size in pixels from the target size in cells and `svg_pixels_per_cell`
-    let pixels_per_cell = config.svg_pixels_per_cell as u32;
-    let target_width_px = target_width_cells * pixels_per_cell;
-    let target_height_px = target_height_cells * 2 * pixels_per_cell;
+    // Use the same cell shape for both fitting and raster bounds, including the 2:1 fallback.
+    let cell_height_per_width = window.map_or(2.0, |window| {
+        let (width, height) = cell_dimensions(window);
+        height / width
+    });
+    let pixels_per_cell = f64::from(config.svg_pixels_per_cell);
+    let target_width_px = f64::from(target_width_cells) * pixels_per_cell;
+    let target_height_px = f64::from(target_height_cells) * pixels_per_cell * cell_height_per_width;
 
-    // Since `find_best_fit` slightly distorts the aspect ratio, use scale to restore it
-    let scale_x = target_width_px as f32 / svg_size.width() as f32;
-    let scale_y = target_height_px as f32 / svg_size.height() as f32;
-    let scale = scale_x.min(scale_y);
-    let target_width_px = (svg_size.width() as f32 * scale) as u32;
-    let target_height_px = (svg_size.height() as f32 * scale) as u32;
+    // Cell rounding or explicit dimensions can still produce bounds that don't match the SVG.
+    // Use one scale to fit within those bounds without stretching.
+    let svg_width = f64::from(svg_size.width());
+    let svg_height = f64::from(svg_size.height());
+    let scale = (target_width_px / svg_width).min(target_height_px / svg_height);
+    let target_width_px = (svg_width * scale) as u32;
+    let target_height_px = (svg_height * scale) as u32;
 
     // Create pixmap with the calculated dimensions
     let mut pixmap =
@@ -56,8 +68,9 @@ pub(super) fn try_load_svg_image<P: AsRef<Path>>(
         })?;
 
     // Render the SVG into the pixmap
+    let scale = scale as f32;
     resvg::render(
-        &tree,
+        tree,
         resvg::tiny_skia::Transform::from_scale(scale, scale),
         &mut pixmap.as_mut(),
     );
@@ -104,6 +117,35 @@ mod tests {
         assert_eq!(pixels.dimensions(), (12, 6));
         assert_eq!(pixels.get_pixel(3, 3).0, [255, 0, 0, 255]);
         assert_eq!(pixels.get_pixel(9, 3).0, [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn svg_rasterization_uses_measured_cell_proportions() {
+        let tree = resvg::usvg::Tree::from_data(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 320">
+                  <rect width="320" height="320" fill="red"/>
+                </svg>"#,
+            &resvg::usvg::Options::default(),
+        )
+        .unwrap();
+        let window = WindowSize {
+            columns: 80,
+            rows: 25,
+            width: 800,
+            height: 1000,
+        };
+        let config = Config {
+            svg_pixels_per_cell: 4,
+            ..Default::default()
+        };
+
+        let pixels = rasterize_svg(&tree, &config, Some(&window))
+            .unwrap()
+            .into_rgba8();
+
+        // An 80×20-cell fit is physically square when cells are 10×40 pixels.
+        assert_eq!(pixels.dimensions(), (320, 320));
+        assert_eq!(pixels.get_pixel(319, 319).0, [255, 0, 0, 255]);
     }
 
     #[test]
