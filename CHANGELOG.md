@@ -1,4 +1,5 @@
 ## Unreleased
+- Add SVG rendering support under the `print-file-svg` feature flag.
 - Add `Protocol::SubBlocks` for Unicode fractional blocks and quadrants. Use it
   when auto-detection finds no graphics protocol; `Protocol::Blocks` still
   selects traditional half blocks.

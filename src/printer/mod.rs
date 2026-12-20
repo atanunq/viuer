@@ -29,6 +29,9 @@ pub use self::sixel_util::is_sixel_supported;
 
 mod iterm;
 
+#[cfg(feature = "print-file-svg")]
+mod svg;
+
 pub(crate) mod read_key;
 
 pub use iterm::iTermPrinter;
@@ -108,6 +111,17 @@ impl Printer for Protocol {
         filename: P,
         config: &Config,
     ) -> ViuResult<(u32, u32)> {
+        // Rasterize SVG before dispatch so iTerm's native file path only receives raster files.
+        #[cfg(feature = "print-file-svg")]
+        if filename
+            .as_ref()
+            .extension()
+            .is_some_and(|ext| ext == "svg")
+        {
+            let img = svg::try_load_svg_image(filename, config)?;
+            return self.print(stdin, stdout, &img, config);
+        }
+
         match self {
             Protocol::Blocks => BlockPrinter.print_from_file(stdin, stdout, filename, config),
             Protocol::SubBlocks => SubBlockPrinter.print_from_file(stdin, stdout, filename, config),
@@ -132,7 +146,7 @@ fn half_block_dimensions(
     width: Option<u32>,
     height: Option<u32>,
 ) -> (u32, u32) {
-    let (w, h) = find_best_fit(img, width, height);
+    let (w, h) = find_best_fit(img.dimensions(), width, height);
 
     // find_best_fit returns values in terminal cells. Hence, we multiply by two
     // because a 5x10 image can fit in 5x5 cells. However, a 5x9 image will also
@@ -140,34 +154,54 @@ fn half_block_dimensions(
     (w, 2 * h - img.height() % 2)
 }
 
-/// Find the best dimensions for the printed image, based on user's input.
+/// Find the best dimensions for the printed image from its pixel dimensions and the requested bounds.
 /// Returns the dimensions of how the image should be printed in **terminal cells**.
 ///
 /// The behaviour is different based on the provided width and height:
 /// - If both are None, the image will be resized to fit in the terminal. Aspect ratio is preserved.
 /// - If only one is provided and the other is None, it will fit the image in the provided boundary. Aspect ratio is preserved.
 /// - If both are provided, the image will be resized to match the new size. Aspect ratio is **not** preserved.
-fn find_best_fit(img: &DynamicImage, width: Option<u32>, height: Option<u32>) -> (u32, u32) {
+fn find_best_fit(image_size: (u32, u32), width: Option<u32>, height: Option<u32>) -> (u32, u32) {
     if let (Some(w), Some(h)) = (width, height) {
         return (w, h);
     }
 
+    let window = window_with_cell_dimensions();
+    find_best_fit_with_window(image_size, width, height, window.as_ref())
+}
+
+fn window_with_cell_dimensions() -> Option<WindowSize> {
     // Keep unit tests independent of the terminal that runs them.
-    let window = if cfg!(test) {
+    if cfg!(test) {
         None
     } else {
         window_size()
             .ok()
             .filter(|size| size.columns > 0 && size.rows > 0 && size.width > 0 && size.height > 0)
-    };
-    match window {
-        Some(window) => fit_to_window(img, width, height, &window),
-        None => fit_without_cell_dimensions(img, width, height),
     }
 }
 
+fn find_best_fit_with_window(
+    image_size: (u32, u32),
+    width: Option<u32>,
+    height: Option<u32>,
+    window: Option<&WindowSize>,
+) -> (u32, u32) {
+    match window {
+        Some(window) => fit_to_window(image_size, width, height, window),
+        None => fit_without_cell_dimensions(image_size, width, height),
+    }
+}
+
+fn cell_dimensions(window: &WindowSize) -> (f64, f64) {
+    (
+        f64::from(window.width) / f64::from(window.columns),
+        f64::from(window.height) / f64::from(window.rows),
+    )
+}
+
 fn fit_to_window(
-    img: &DynamicImage,
+    (img_width, img_height): (u32, u32),
     width: Option<u32>,
     height: Option<u32>,
     window: &WindowSize,
@@ -183,11 +217,9 @@ fn fit_to_window(
     };
 
     // The size in cells must account for the actual shape of each cell.
-    let cell_width = f64::from(window.width) / f64::from(window.columns);
-    let cell_height = f64::from(window.height) / f64::from(window.rows);
-    let rows_per_column =
-        f64::from(img.height()) * cell_width / (f64::from(img.width()) * cell_height);
-    let width_limit = f64::from(max_width.min(img.width()));
+    let (cell_width, cell_height) = cell_dimensions(window);
+    let rows_per_column = f64::from(img_height) * cell_width / (f64::from(img_width) * cell_height);
+    let width_limit = f64::from(max_width.min(img_width));
     let width = width_limit.min(f64::from(max_height) / rows_per_column);
     let height = width * rows_per_column;
 
@@ -199,20 +231,17 @@ fn fit_to_window(
 
 // When pixel dimensions are unavailable, fall back to cells twice as tall as they are wide.
 fn fit_without_cell_dimensions(
-    img: &DynamicImage,
+    (img_width, img_height): (u32, u32),
     width: Option<u32>,
     height: Option<u32>,
 ) -> (u32, u32) {
-    let (img_width, img_height) = img.dimensions();
-
     match (width, height) {
         (None, None) => {
             let (term_w, term_h) = terminal_size();
             let (w, h) = fit_dimensions(img_width, img_height, term_w as u32, term_h as u32);
 
-            // One less row because two reasons:
-            // - the prompt after executing the command will take a line
-            // - gifs flicker
+            // One less row because the prompt after executing the command will take a line.
+            // Also causes gifs to flicker.
             let h = if h == term_h as u32 { h - 1 } else { h };
             (w, h)
         }
@@ -302,13 +331,8 @@ mod tests {
         assert_eq!(std::str::from_utf8(&vec).unwrap(), str);
     }
 
-    fn best_fit_large_test_image() -> DynamicImage {
-        DynamicImage::ImageRgba8(image::RgbaImage::new(600, 499))
-    }
-
-    fn best_fit_small_test_image() -> DynamicImage {
-        DynamicImage::ImageRgba8(image::RgbaImage::new(40, 25))
-    }
+    const BEST_FIT_LARGE_IMAGE_SIZE: (u32, u32) = (600, 499);
+    const BEST_FIT_SMALL_IMAGE_SIZE: (u32, u32) = (40, 25);
 
     fn resize_get_large_test_image() -> DynamicImage {
         DynamicImage::ImageRgba8(image::RgbaImage::new(1000, 799))
@@ -389,33 +413,37 @@ mod tests {
 
     #[test]
     fn fit_uses_reported_cell_proportions() {
-        let img = DynamicImage::new_rgba8(320, 160);
+        let image_size = (320, 160);
         let window = WindowSize {
             columns: 80,
             rows: 25,
             width: 1120,
             height: 850,
         };
-        assert_eq!(fit_to_window(&img, None, None, &window), (80, 17));
-        assert_eq!(fit_without_cell_dimensions(&img, None, None), (80, 20));
-        assert_eq!(fit_to_window(&img, Some(40), None, &window), (40, 9));
-        assert_eq!(fit_to_window(&img, Some(120), None, &window), (120, 25));
-        assert_eq!(fit_to_window(&img, None, Some(10), &window), (49, 10));
+        assert_eq!(fit_to_window(image_size, None, None, &window), (80, 17));
+        assert_eq!(
+            fit_without_cell_dimensions(image_size, None, None),
+            (80, 20)
+        );
+        assert_eq!(fit_to_window(image_size, Some(40), None, &window), (40, 9));
+        assert_eq!(
+            fit_to_window(image_size, Some(120), None, &window),
+            (120, 25)
+        );
+        assert_eq!(fit_to_window(image_size, None, Some(10), &window), (49, 10));
 
-        let wide = DynamicImage::new_rgba8(320, 80);
-        assert_eq!(fit_to_window(&wide, None, Some(10), &window), (80, 9));
+        assert_eq!(fit_to_window((320, 80), None, Some(10), &window), (80, 9));
     }
 
     #[test]
     fn fit_uses_full_width_for_bfa_aspect_ratio_in_wide_window() {
-        let img = DynamicImage::new_rgba8(256, 144);
         let window = WindowSize {
             columns: 156,
             rows: 40,
             width: 2184,
             height: 1360,
         };
-        assert_eq!(fit_to_window(&img, None, None, &window), (156, 37));
+        assert_eq!(fit_to_window((256, 144), None, None, &window), (156, 37));
     }
 
     #[test]
@@ -423,18 +451,15 @@ mod tests {
         let width = None;
         let height = None;
 
-        let img = best_fit_large_test_image();
-        let (w, h) = find_best_fit(&img, width, height);
+        let (w, h) = find_best_fit(BEST_FIT_LARGE_IMAGE_SIZE, width, height);
         assert_eq!(w, 57);
         assert_eq!(h, 23);
 
-        let img = best_fit_small_test_image();
-        let (w, h) = find_best_fit(&img, width, height);
+        let (w, h) = find_best_fit(BEST_FIT_SMALL_IMAGE_SIZE, width, height);
         assert_eq!(w, 40);
         assert_eq!(h, 13);
 
-        let img = DynamicImage::ImageRgba8(image::RgbaImage::new(160, 80));
-        let (w, h) = find_best_fit(&img, width, height);
+        let (w, h) = find_best_fit((160, 80), width, height);
         assert_eq!(w, 80);
         assert_eq!(h, 20);
     }
@@ -444,23 +469,21 @@ mod tests {
         let width = Some(100);
         let height = None;
 
-        let img = best_fit_large_test_image();
-        let (w, h) = find_best_fit(&img, width, height);
+        let (w, h) = find_best_fit(BEST_FIT_LARGE_IMAGE_SIZE, width, height);
         assert_eq!(w, 100);
         assert_eq!(h, 41);
 
-        let img = best_fit_small_test_image();
-        let (w, h) = find_best_fit(&img, width, height);
+        let (w, h) = find_best_fit(BEST_FIT_SMALL_IMAGE_SIZE, width, height);
         assert_eq!(w, 40);
         assert_eq!(h, 13);
 
         let width = Some(6);
-        let (w, h) = find_best_fit(&img, width, height);
+        let (w, h) = find_best_fit(BEST_FIT_SMALL_IMAGE_SIZE, width, height);
         assert_eq!(w, 6);
         assert_eq!(h, 1);
 
         let width = Some(3);
-        let (w, h) = find_best_fit(&img, width, height);
+        let (w, h) = find_best_fit(BEST_FIT_SMALL_IMAGE_SIZE, width, height);
         assert_eq!(w, 3);
         assert_eq!(h, 1);
     }
@@ -470,14 +493,12 @@ mod tests {
         let width = None;
         let height = Some(90);
 
-        let img = best_fit_large_test_image();
-        let (w, h) = find_best_fit(&img, width, height);
+        let (w, h) = find_best_fit(BEST_FIT_LARGE_IMAGE_SIZE, width, height);
         assert_eq!(w, 216);
         assert_eq!(h, 90);
 
         let height = Some(4);
-        let img = best_fit_small_test_image();
-        let (w, h) = find_best_fit(&img, width, height);
+        let (w, h) = find_best_fit(BEST_FIT_SMALL_IMAGE_SIZE, width, height);
         assert_eq!(w, 12);
         assert_eq!(h, 4);
     }
@@ -487,13 +508,11 @@ mod tests {
         let width = Some(15);
         let height = Some(9);
 
-        let img = best_fit_large_test_image();
-        let (w, h) = find_best_fit(&img, width, height);
+        let (w, h) = find_best_fit(BEST_FIT_LARGE_IMAGE_SIZE, width, height);
         assert_eq!(w, 15);
         assert_eq!(h, 9);
 
-        let img = best_fit_small_test_image();
-        let (w, h) = find_best_fit(&img, width, height);
+        let (w, h) = find_best_fit(BEST_FIT_SMALL_IMAGE_SIZE, width, height);
         assert_eq!(w, 15);
         assert_eq!(h, 9);
     }

@@ -49,6 +49,24 @@
 //! #[cfg(feature="print-file")]
 //! viuer::print_from_file("img.jpg", &conf).expect("Image printing failed.");
 //! ```
+//!
+//! ### SVG files
+//!
+//! The optional `print-file-svg` feature enables `print-file` and adds support for `.svg` paths
+//! in `print_from_file`. viuer rasterizes the SVG before handing it to the selected protocol, so
+//! the same file API works with every enabled renderer. The `Config::svg_pixels_per_cell` field
+//! controls rasterization resolution.
+//!
+//! ```no_run
+//! # #[cfg(feature = "print-file-svg")]
+//! # {
+//! let conf = viuer::Config {
+//!     width: Some(40),
+//!     ..Default::default()
+//! };
+//! viuer::print_from_file("logo.svg", &conf).expect("SVG printing failed.");
+//! # }
+//! ```
 
 #[cfg(feature = "print-file")]
 use std::path::Path;
@@ -116,8 +134,10 @@ pub fn print(img: &DynamicImage, config: &Config) -> ViuResult<(u32, u32)> {
     Ok((w, h))
 }
 
-/// Helper method that reads a file, tries to decode and print it. The feature is available only
-/// with the `print-file` feature.
+/// Reads and prints an image file using the protocol selected by [Config::resolved_protocol].
+///
+/// Available with the `print-file` feature. Enable `print-file-svg` to also support files
+/// with the `.svg` extension.
 ///
 /// ## Example
 /// ```no_run

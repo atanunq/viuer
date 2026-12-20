@@ -19,6 +19,9 @@ pub enum ViuError {
     /// Error while printing with Sixel
     #[cfg(feature = "icy_sixel")]
     IcySixelError(String),
+    /// Error with SVG processing
+    #[cfg(feature = "print-file-svg")]
+    SVGProcessingError(String),
 }
 
 impl std::error::Error for ViuError {}
@@ -40,6 +43,13 @@ impl From<tempfile::PersistError> for ViuError {
     }
 }
 
+#[cfg(feature = "print-file-svg")]
+impl From<resvg::usvg::Error> for ViuError {
+    fn from(err: resvg::usvg::Error) -> Self {
+        ViuError::SVGProcessingError(format!("SVG parsing error: {}", err))
+    }
+}
+
 impl std::fmt::Display for ViuError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -51,6 +61,8 @@ impl std::fmt::Display for ViuError {
             ViuError::KittyNotSupported => write!(f, "Kitty graphics protocol not supported"),
             #[cfg(feature = "icy_sixel")]
             ViuError::IcySixelError(e) => write!(f, "Sixel error: {:?}", e),
+            #[cfg(feature = "print-file-svg")]
+            ViuError::SVGProcessingError(s) => write!(f, "{}", s),
         }
     }
 }

@@ -79,7 +79,7 @@ fn print_sub_blocks(
     {
         return Err(sample_size_error());
     }
-    let (width, rows) = find_best_fit(img, config.width, config.height);
+    let (width, rows) = find_best_fit(img.dimensions(), config.width, config.height);
     let sample_width = width
         .checked_mul(SUBPIXEL_COLUMNS)
         .filter(|&width| width > 0)

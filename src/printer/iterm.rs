@@ -83,7 +83,7 @@ fn print_buffer(
 ) -> ViuResult<(u32, u32)> {
     adjust_offset(stdout, config)?;
 
-    let (w, h) = find_best_fit(img, config.width, config.height);
+    let (w, h) = find_best_fit(img.dimensions(), config.width, config.height);
     // When both dimensions are explicit, fill the requested rectangle even if it stretches the image.
     let preserve_aspect_ratio = u8::from(config.width.is_none() || config.height.is_none());
 

@@ -42,6 +42,12 @@ pub struct Config {
     /// Use Sixel protocol if the terminal supports it. Defaults to true.
     #[cfg(feature = "icy_sixel")]
     pub use_sixel: bool,
+    /// Horizontal pixels per terminal cell for SVG rasterization. Defaults to 16.
+    ///
+    /// Vertical resolution follows the terminal's reported cell proportions, or a 2:1
+    /// height-to-width ratio when pixel dimensions are unavailable.
+    #[cfg(feature = "print-file-svg")]
+    pub svg_pixels_per_cell: u8,
 }
 
 impl Config {
@@ -86,6 +92,8 @@ impl std::default::Default for Config {
             use_iterm: true,
             #[cfg(feature = "icy_sixel")]
             use_sixel: true,
+            #[cfg(feature = "print-file-svg")]
+            svg_pixels_per_cell: 16,
         }
     }
 }
