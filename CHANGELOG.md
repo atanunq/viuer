@@ -1,15 +1,41 @@
-## next
+## Unreleased
+- Add SVG rendering support under the `print-file-svg` feature flag.
+- Add `Protocol::SubBlocks` for Unicode fractional blocks and quadrants. Use it
+  when auto-detection finds no graphics protocol; `Protocol::Blocks` still
+  selects traditional half blocks.
+- Preserve visible edge colors when resizing transparent images in both block modes.
+- Probe for iTerm2 inline image support using `OSC 1337;Capabilities`, with
+  `OSC 1337;ReportCellSize` and environment checks as fallbacks.
+
+## 0.14.0
+- Stop enabling the unused AVIF encoder in `print-file` to reduce the number of dependencies
+
+## 0.13.0
+- Rename the internal `PrinterType` enum to `Protocol` and export it as `viuer::Protocol`.
+- Add `Config::protocol` to select a rendering protocol explicitly, bypassing terminal capability
+  detection. Automatic detection remains the default
+- Add `Config::resolved_protocol()` to report which protocol printing will use
+- Use the terminal's reported cell proportions to size images consistently across renderers,
+  including when using `viuer::resize`. Fall back to the existing 2:1 cell assumption when pixel
+  dimensions are unavailable
+- Fix cursor placement after Kitty output in iTerm2 and honor explicit width and height in native iTerm output
+
+## 0.12.0
+- Remove `sixel-rs` dependency. `sixel` feature now points to the `icy_sixel` implementation
+- Enable `icy_sixel` feature by default
+
+## 0.11.0
 - Add `Konsole` as a available terminal for iterm2 images
 - Add `stdin` internal argument to make printer utils testable
 - Ignore Error in Kitty if the temporary file has been deleted by the terminal. Fixes `KittySupport::Local`
 - Check for Kitty support on terminals via protocol query, instead of static `TERM` environment variable checking
+- Bump `console` dependency
 
 ## 0.10.0
 - Add `icy_sixel` feature that uses a Rust implementation of Sixel
 - Remove `lazy_static` dependency in favor of `std::sync::LazyLock`
 - MSRV is now 1.80
 - Use sixel if found in device attributes instead of static TERM list
-- Detect iterm2 protocol support by querying `1337;Capabilities` or `1337;ReportCellSize`
 
 ## 0.9.2
 - Use iterm and sixel in more terminals

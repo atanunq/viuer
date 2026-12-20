@@ -4,11 +4,14 @@
 
 //! Library to display images in the terminal.
 //!
-//! This library contains functionality extracted from the [`viu`](https://github.com/atanunq/viu) crate.
-//! It aims to provide an easy to use interface to print images in the terminal. Uses some abstractions
-//! provided by the [`image`] crate. [Kitty](https://sw.kovidgoyal.net/kitty/graphics-protocol.html)
-//! and [iTerm](https://iterm2.com/documentation-images.html) graphic protocols are supported and used by default,
-//! if detected. If not, `viuer` will fallback to using regular half blocks instead (▄ and ▀).
+//! Extracted from [`viu`](https://github.com/atanunq/viu), this library displays images from the
+//! [`image`] crate using Sixel, [iTerm](https://iterm2.com/documentation-images.html), or
+//! [Kitty](https://sw.kovidgoyal.net/kitty/graphics-protocol.html) graphics. Sixel support is
+//! provided by the `icy_sixel` feature, enabled by default.
+//!
+//! By default, `viuer` detects which protocols the terminal supports, preferring Sixel, then iTerm,
+//! then Kitty, and falls back to Unicode sub-blocks. Set [Config::protocol] to choose the
+//! output explicitly, for example [Protocol::Blocks] for traditional half blocks.
 //!
 //! ## Basic Usage
 //! The default features of this crate can only work with [image::DynamicImage]. The below example
@@ -46,6 +49,24 @@
 //! #[cfg(feature="print-file")]
 //! viuer::print_from_file("img.jpg", &conf).expect("Image printing failed.");
 //! ```
+//!
+//! ### SVG files
+//!
+//! The optional `print-file-svg` feature enables `print-file` and adds support for `.svg` paths
+//! in `print_from_file`. viuer rasterizes the SVG before handing it to the selected protocol, so
+//! the same file API works with every enabled renderer. The `Config::svg_pixels_per_cell` field
+//! controls rasterization resolution.
+//!
+//! ```no_run
+//! # #[cfg(feature = "print-file-svg")]
+//! # {
+//! let conf = viuer::Config {
+//!     width: Some(40),
+//!     ..Default::default()
+//! };
+//! viuer::print_from_file("logo.svg", &conf).expect("SVG printing failed.");
+//! # }
+//! ```
 
 #[cfg(feature = "print-file")]
 use std::path::Path;
@@ -56,7 +77,7 @@ use crossterm::{
     execute,
 };
 use image::DynamicImage;
-use printer::{Printer, PrinterType};
+use printer::Printer;
 
 mod config;
 mod error;
@@ -65,14 +86,13 @@ mod utils;
 
 pub use config::Config;
 pub use error::{ViuError, ViuResult};
-pub use printer::{get_kitty_support, is_iterm_supported, resize, KittySupport};
+pub use printer::{get_kitty_support, is_iterm_supported, resize, KittySupport, Protocol};
 pub use utils::terminal_size;
 
-#[cfg(any(feature = "sixel", feature = "icy_sixel"))]
+#[cfg(feature = "icy_sixel")]
 pub use printer::is_sixel_supported;
 
-/// Default printing method. Uses either iTerm or Kitty graphics protocol, if supported,
-/// and half blocks otherwise.
+/// Prints an image using the protocol selected by [Config::resolved_protocol].
 ///
 /// Check the [Config] struct for all customization options.
 /// ## Example
@@ -103,7 +123,9 @@ pub fn print(img: &DynamicImage, config: &Config) -> ViuResult<(u32, u32)> {
     // This is required to get a "Term" instance for "::read_key"
     let term = Term::stdout();
 
-    let (w, h) = choose_printer(config).print(&term, &mut stdout, img, config)?;
+    let (w, h) = config
+        .resolved_protocol()
+        .print(&term, &mut stdout, img, config)?;
 
     if config.restore_cursor {
         execute!(&mut stdout, RestorePosition)?;
@@ -112,8 +134,10 @@ pub fn print(img: &DynamicImage, config: &Config) -> ViuResult<(u32, u32)> {
     Ok((w, h))
 }
 
-/// Helper method that reads a file, tries to decode and print it. The feature is available only
-/// with the `print-file` feature.
+/// Reads and prints an image file using the protocol selected by [Config::resolved_protocol].
+///
+/// Available with the `print-file` feature. Enable `print-file-svg` to also support files
+/// with the `.svg` extension.
 ///
 /// ## Example
 /// ```no_run
@@ -137,32 +161,12 @@ pub fn print_from_file<P: AsRef<Path>>(filename: P, config: &Config) -> ViuResul
     // This is required to get a "Term" instance for "::read_key"
     let term = Term::stdout();
 
-    let (w, h) = choose_printer(config).print_from_file(&term, &mut stdout, filename, config)?;
+    let protocol = config.resolved_protocol();
+    let (w, h) = protocol.print_from_file(&term, &mut stdout, filename, config)?;
 
     if config.restore_cursor {
         execute!(&mut stdout, RestorePosition)?;
     };
 
     Ok((w, h))
-}
-
-// Choose the appropriate printer to use based on user config and availability
-fn choose_printer(config: &Config) -> PrinterType {
-    #[cfg(any(feature = "icy_sixel", all(feature = "sixel", windows)))]
-    if config.use_sixel && is_sixel_supported() {
-        return PrinterType::IcySixel;
-    }
-
-    #[cfg(all(feature = "sixel", not(windows)))]
-    if config.use_sixel && is_sixel_supported() {
-        return PrinterType::Sixel;
-    }
-
-    if config.use_iterm && is_iterm_supported() {
-        PrinterType::iTerm
-    } else if config.use_kitty && get_kitty_support() != KittySupport::None {
-        PrinterType::Kitty
-    } else {
-        PrinterType::Block
-    }
 }

@@ -1,4 +1,5 @@
 use crate::error::ViuResult;
+use crate::printer::read_key::RawModeGuard;
 use crate::printer::{adjust_offset, find_best_fit, Printer, ReadKey};
 use crate::{Config, ViuError};
 use base64::{engine::general_purpose, Engine};
@@ -22,6 +23,14 @@ static ITERM_SUPPORT: LazyLock<bool> = LazyLock::new(check_iterm_support);
 /// Returns the terminal's support for the iTerm graphics protocol.
 pub fn is_iterm_supported() -> bool {
     *ITERM_SUPPORT
+}
+
+// The Kitty cursor workaround is specific to iTerm2. LC_TERMINAL can identify
+// it over SSH even when TERM_PROGRAM isn't forwarded.
+pub(super) fn is_iterm_terminal() -> bool {
+    ["TERM_PROGRAM", "LC_TERMINAL"]
+        .into_iter()
+        .any(|name| std::env::var(name).is_ok_and(|value| value.contains("iTerm")))
 }
 
 impl Printer for iTermPrinter {
@@ -78,11 +87,14 @@ fn print_buffer(
 ) -> ViuResult<(u32, u32)> {
     adjust_offset(stdout, config)?;
 
-    let (w, h) = find_best_fit(img, config.width, config.height);
+    let (w, h) = find_best_fit(img.dimensions(), config.width, config.height);
+    // When both dimensions are explicit, fill the requested rectangle even if it stretches the image.
+    let preserve_aspect_ratio = u8::from(config.width.is_none() || config.height.is_none());
 
     writeln!(
         stdout,
-        "\x1b]1337;File=inline=1;preserveAspectRatio=1;size={};width={};height={}:{}\x07",
+        "\x1b]1337;File=inline=1;preserveAspectRatio={};size={};width={};height={}:{}\x07",
+        preserve_aspect_ratio,
         img_content.len(),
         w,
         h,
@@ -219,22 +231,30 @@ fn has_iterm_support_reportcellsize(stdout: &mut impl Write, stdin: &impl ReadKe
 
 /// Check if the iTerm protocol can be used
 fn check_iterm_support() -> bool {
-    let mut stdout = std::io::stdout();
     let term = Term::stdout();
-    if has_iterm_support_capabilities(&mut stdout, &term).is_ok() {
-        // DEBUG: REMOVE THIS BEFORE MERGE
-        eprintln!("Capabilities OK");
-        return true;
+    if term.is_term() {
+        // Keep terminal replies from being echoed while the probes are read.
+        if let Ok(_raw_mode) = RawModeGuard::new() {
+            let mut stdout = std::io::stdout();
+            if has_iterm_support_capabilities(&mut stdout, &term).is_ok() {
+                // DEBUG: REMOVE THIS BEFORE MERGE
+                eprintln!("Capabilities OK");
+                return true;
+            }
+            if has_iterm_support_reportcellsize(&mut stdout, &term).is_ok() {
+                // DEBUG: REMOVE THIS BEFORE MERGE
+                eprintln!("ReportCellSize OK");
+                return true;
+            }
+        }
     }
-    if has_iterm_support_reportcellsize(&mut stdout, &term).is_ok() {
-        // DEBUG: REMOVE THIS BEFORE MERGE
-        eprintln!("ReportCellSize OK");
+
+    if is_iterm_terminal() {
         return true;
     }
 
     if let Ok(term) = std::env::var("TERM_PROGRAM") {
-        if term.contains("iTerm")
-            || term.contains("WezTerm")
+        if term.contains("WezTerm")
             || term.contains("mintty")
             || term.contains("rio")
             || term.contains("WarpTerminal")
@@ -243,14 +263,11 @@ fn check_iterm_support() -> bool {
         }
     }
     if let Ok(lc_term) = std::env::var("LC_TERMINAL") {
-        if lc_term.contains("iTerm")
-            || lc_term.contains("WezTerm")
-            || lc_term.contains("mintty")
-            || lc_term.contains("rio")
-        {
+        if lc_term.contains("WezTerm") || lc_term.contains("mintty") || lc_term.contains("rio") {
             return true;
         }
     }
+
     // Konsole does not have "TERM_PROGRAM" and only has "TERM=xterm-256color", which is too generic
     // but in exchange, there is the following Konsole-only environment variable with which we can detect it
     if let Ok(version) = std::env::var("KONSOLE_VERSION") {
@@ -268,6 +285,27 @@ mod tests {
 
     use super::*;
     use image::GenericImage;
+
+    #[test]
+    fn test_print_with_explicit_width_and_height() {
+        let img = DynamicImage::new_rgba8(2, 2);
+        let config = Config {
+            width: Some(12),
+            height: Some(4),
+            ..Default::default()
+        };
+        let mut output = Vec::new();
+
+        assert_eq!(
+            iTermPrinter
+                .print(&TestKeys::new(&[]), &mut output, &img, &config)
+                .unwrap(),
+            (12, 4)
+        );
+        let output = std::str::from_utf8(&output).unwrap();
+        assert!(output.contains(";preserveAspectRatio=0;"));
+        assert!(output.contains(";width=12;height=4:"));
+    }
 
     #[test]
     fn test_print_e2e() {
