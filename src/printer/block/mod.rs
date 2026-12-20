@@ -490,6 +490,31 @@ mod tests {
     }
 
     #[test]
+    fn sub_blocks_fit_tall_image_to_at_least_one_column() {
+        let img = DynamicImage::new_rgb8(100, 1000);
+        let config = Config {
+            width: Some(80),
+            height: Some(4),
+            preserve_aspect_ratio: true,
+            absolute_offset: false,
+            ..Default::default()
+        };
+        let mut stream = Ansi::new(Vec::new());
+
+        assert_eq!(
+            print_sub_blocks(&mut stream, &img, &config).unwrap(),
+            (1, 4)
+        );
+        assert_eq!(
+            std::str::from_utf8(stream.get_ref())
+                .unwrap()
+                .lines()
+                .count(),
+            4
+        );
+    }
+
+    #[test]
     fn sub_blocks_fill_the_requested_rows_for_odd_and_even_source_heights() {
         let (width, height) = (6, 3);
         let config = Config {

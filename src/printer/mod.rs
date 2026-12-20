@@ -309,7 +309,9 @@ fn fit_dimensions(width: u32, height: u32, bound_width: u32, bound_height: u32) 
     if use_width {
         (bound_width, std::cmp::max(1, intermediate / 2))
     } else {
-        (intermediate, std::cmp::max(1, bound_height / 2))
+        // A nonempty image still needs a column when the fitted width is below one cell.
+        let fitted_width = intermediate.max(1).min(width).min(bound_width);
+        (fitted_width, std::cmp::max(1, bound_height / 2))
     }
 }
 
