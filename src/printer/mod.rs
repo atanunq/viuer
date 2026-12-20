@@ -135,14 +135,9 @@ impl Printer for Protocol {
 
 /// Resize a [image::DynamicImage] so that it fits within optional width and height bounds.
 /// If none are provided, terminal size is used instead.
-/// Set `preserve_aspect_ratio` to treat two explicit dimensions as bounds.
-pub fn resize(
-    img: &DynamicImage,
-    width: Option<u32>,
-    height: Option<u32>,
-    preserve_aspect_ratio: bool,
-) -> DynamicImage {
-    let (width, height) = half_block_dimensions(img, width, height, preserve_aspect_ratio);
+/// If both dimensions are provided, resize to match them exactly in terminal cells.
+pub fn resize(img: &DynamicImage, width: Option<u32>, height: Option<u32>) -> DynamicImage {
+    let (width, height) = half_block_dimensions(img, width, height, false);
     img.resize_exact(width, height, image::imageops::FilterType::CatmullRom)
 }
 
@@ -381,12 +376,12 @@ mod tests {
         let height = None;
 
         let img = resize_get_large_test_image();
-        let new_img = resize(&img, width, height, false);
+        let new_img = resize(&img, width, height);
         assert_eq!(new_img.width(), 60);
         assert_eq!(new_img.height(), 45);
 
         let img = resize_get_small_test_image();
-        let new_img = resize(&img, width, height, false);
+        let new_img = resize(&img, width, height);
         assert_eq!(new_img.width(), 20);
         assert_eq!(new_img.height(), 10);
     }
@@ -397,12 +392,12 @@ mod tests {
         let height = None;
 
         let img = resize_get_large_test_image();
-        let new_img = resize(&img, width, height, false);
+        let new_img = resize(&img, width, height);
         assert_eq!(new_img.width(), 100);
         assert_eq!(new_img.height(), 77);
 
         let img = resize_get_small_test_image();
-        let new_img = resize(&img, width, height, false);
+        let new_img = resize(&img, width, height);
         assert_eq!(new_img.width(), 20);
         assert_eq!(new_img.height(), 10);
     }
@@ -413,13 +408,13 @@ mod tests {
         let mut height = Some(90);
 
         let img = resize_get_large_test_image();
-        let new_img = resize(&img, width, height, false);
+        let new_img = resize(&img, width, height);
         assert_eq!(new_img.width(), 225);
         assert_eq!(new_img.height(), 179);
 
         height = Some(4);
         let img = resize_get_small_test_image();
-        let new_img = resize(&img, width, height, false);
+        let new_img = resize(&img, width, height);
         assert_eq!(new_img.width(), 16);
         assert_eq!(new_img.height(), 8);
     }
@@ -430,12 +425,12 @@ mod tests {
         let height = Some(9);
 
         let img = resize_get_large_test_image();
-        let new_img = resize(&img, width, height, false);
+        let new_img = resize(&img, width, height);
         assert_eq!(new_img.width(), 15);
         assert_eq!(new_img.height(), 17);
 
         let img = resize_get_small_test_image();
-        let new_img = resize(&img, width, height, false);
+        let new_img = resize(&img, width, height);
         assert_eq!(new_img.width(), 15);
         assert_eq!(new_img.height(), 18);
     }
