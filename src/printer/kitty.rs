@@ -1,13 +1,18 @@
 use super::iterm::is_iterm_terminal;
 use crate::error::{ViuError, ViuResult};
 use crate::printer::read_key::{
-    read_through_dsr, terminal_text, RawModeGuard, DSR_QUERY, DSR_REPLY,
+    query_primary_device_attributes, read_through_dsr, terminal_text, RawModeGuard, DSR_QUERY,
+    DSR_REPLY,
 };
 use crate::printer::{adjust_offset, find_best_fit, Printer, ReadKey};
 use crate::utils::terminal_size;
 use crate::{Config, Protocol};
 use base64::{engine::general_purpose, Engine};
 use console::{Key, Term};
+use crossterm::{
+    cursor::MoveTo,
+    style::{Attribute, SetAttribute},
+};
 use image::GenericImageView;
 use std::io::Write;
 use std::io::{Error, ErrorKind};
@@ -147,16 +152,19 @@ fn wait_for_dsr(stdin: &impl ReadKey, stdout: &mut impl Write) -> ViuResult {
 
 /// Query the terminal whether it can display inline images (the kitty image protocol base-line)
 fn has_remote_support(stdin: &impl ReadKey, stdout: &mut impl Write) -> ViuResult {
-    // send the query
+    // Some terminals print unknown APC commands as text. Request the cursor
+    // position before sending the concealed query so we can restore it without
+    // overwriting the caller's saved position.
+    let cursor_position_query = "\x1b[6n";
     write!(
         stdout,
-        // First query send a query for kitty image protocol
-        "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\",
+        "{cursor_position_query}{}\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\{}",
+        SetAttribute(Attribute::Hidden),
+        SetAttribute(Attribute::NoHidden),
     )?;
     // Then, send "primary device attributes" as a fall-back if kitty protocol is not supported.
     // This is practically implemented in all terminals and prevents a infinite loop if kitty is not supported.
-    write!(stdout, "\x1b[c")?;
-    stdout.flush()?;
+    query_primary_device_attributes(stdout)?;
 
     let mut response = Vec::new();
 
@@ -175,7 +183,26 @@ fn has_remote_support(stdin: &impl ReadKey, stdout: &mut impl Write) -> ViuResul
         return Ok(());
     }
 
+    // A terminal that printed the concealed query may have moved the cursor.
+    // Move it back if the terminal answered the cursor-position request.
+    if let Some(position) = reported_cursor_position(&response_text) {
+        write!(stdout, "{position}")?;
+        stdout.flush()?;
+    }
+
     Err(ViuError::KittyResponse(response))
+}
+
+// Find the cursor report (CSI row;column R) among the probe replies.
+// The terminal reports one-based row and column; MoveTo takes zero-based column and row.
+fn reported_cursor_position(response: &str) -> Option<MoveTo> {
+    response.split("\x1b[").skip(1).find_map(|sequence| {
+        let (position, _) = sequence.split_once('R')?;
+        let (row, column) = position.split_once(';')?;
+        let row = row.parse::<u16>().ok()?.checked_sub(1)?;
+        let column = column.parse::<u16>().ok()?.checked_sub(1)?;
+        Some(MoveTo(column, row))
+    })
 }
 
 /// Query the terminal whether it can display an image from a file.
@@ -339,6 +366,31 @@ mod tests {
     use super::*;
     use image::{DynamicImage, GenericImage};
 
+    const INLINE_PROBE: &str =
+        "\x1b[6n\x1b[8m\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[28m\x1b[c";
+
+    #[test]
+    fn parses_cursor_position_among_other_replies() {
+        let response = "\x1b_Gi=31;OK\x1b\\\x1b[12;34R\x1b[?1;2c";
+
+        assert_eq!(reported_cursor_position(response), Some(MoveTo(33, 11)));
+        assert_eq!(reported_cursor_position("\x1b[1;1R"), Some(MoveTo(0, 0)));
+    }
+
+    #[test]
+    fn ignores_missing_or_invalid_cursor_reports() {
+        for response in [
+            "\x1b[?1;2c",
+            "\x1b[12;34",
+            "\x1b[12R",
+            "\x1b[0;34R",
+            "\x1b[12;0R",
+            "\x1b[12;65536R",
+        ] {
+            assert_eq!(reported_cursor_position(response), None, "{response:?}");
+        }
+    }
+
     #[test]
     fn test_print_local() {
         let img = DynamicImage::ImageRgba8(image::RgbaImage::new(40, 25));
@@ -415,6 +467,10 @@ mod tests {
         let mut stdout = Vec::new();
 
         let test_data = [
+            Key::UnknownEscSeq(vec!['[', '5']),
+            Key::Char(';'),
+            Key::Char('7'),
+            Key::Char('R'),
             Key::UnknownEscSeq(vec!['_']),
             Key::Char('G'),
             Key::Char('i'),
@@ -438,7 +494,7 @@ mod tests {
         has_remote_support(&test_response, &mut stdout).unwrap();
         let result = std::str::from_utf8(&stdout).unwrap();
 
-        assert_eq!(result, "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
+        assert_eq!(result, INLINE_PROBE);
         assert!(test_response.reached_end());
 
         stdout.clear();
@@ -488,7 +544,7 @@ mod tests {
         has_remote_support(&test_response, &mut stdout).unwrap_err();
         let result = std::str::from_utf8(&stdout).unwrap();
 
-        assert_eq!(result, "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
+        assert_eq!(result, INLINE_PROBE);
         assert!(test_response.reached_end());
     }
 
@@ -523,7 +579,7 @@ mod tests {
         has_remote_support(&test_response, &mut stdout).unwrap();
         let result = std::str::from_utf8(&stdout).unwrap();
 
-        assert_eq!(result, "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
+        assert_eq!(result, INLINE_PROBE);
         assert!(test_response.reached_end());
 
         stdout.clear();
@@ -576,7 +632,29 @@ mod tests {
         has_remote_support(&test_response, &mut stdout).unwrap_err();
         let result = std::str::from_utf8(&stdout).unwrap();
 
-        assert_eq!(result, "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
+        assert_eq!(result, INLINE_PROBE);
         assert!(test_response.reached_end());
+    }
+
+    #[test]
+    fn restores_reported_cursor_when_kitty_is_unsupported() {
+        let test_data = [
+            Key::UnknownEscSeq(vec!['[', '1', '2']),
+            Key::Char(';'),
+            Key::Char('3'),
+            Key::Char('4'),
+            Key::Char('R'),
+            Key::UnknownEscSeq(vec!['[', '?', '6']),
+            Key::Char('c'),
+        ];
+        let stdin = TestKeys::new(&test_data);
+        let mut stdout = Vec::new();
+
+        assert!(has_remote_support(&stdin, &mut stdout).is_err());
+        assert_eq!(
+            std::str::from_utf8(&stdout).unwrap(),
+            format!("{INLINE_PROBE}\x1b[12;34H")
+        );
+        assert!(stdin.reached_end());
     }
 }

@@ -1,8 +1,13 @@
 use console::{Key, Term};
-use std::io;
+use std::io::{self, Write};
 
 pub(crate) const DSR_QUERY: &str = "\x1b[5n";
 pub(crate) const DSR_REPLY: &str = "\x1b[0n";
+
+pub(crate) fn query_primary_device_attributes(stdout: &mut impl Write) -> io::Result<()> {
+    stdout.write_all(b"\x1b[c")?;
+    stdout.flush()
+}
 
 // The status reply can be grouped into one key or split across several keys.
 pub(crate) fn read_through_dsr(stdin: &impl ReadKey) -> (String, Vec<Key>) {
