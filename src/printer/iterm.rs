@@ -85,9 +85,15 @@ fn print_buffer(
 ) -> ViuResult<(u32, u32)> {
     adjust_offset(stdout, config)?;
 
-    let (w, h) = find_best_fit(img.dimensions(), config.width, config.height);
+    let (w, h) = find_best_fit(
+        img.dimensions(),
+        config.width,
+        config.height,
+        config.preserve_aspect_ratio,
+    );
     // When both dimensions are explicit, fill the requested rectangle even if it stretches the image.
-    let preserve_aspect_ratio = u8::from(config.width.is_none() || config.height.is_none());
+    let preserve_aspect_ratio =
+        u8::from(config.preserve_aspect_ratio || config.width.is_none() || config.height.is_none());
 
     writeln!(
         stdout,
@@ -244,6 +250,28 @@ mod tests {
         let output = std::str::from_utf8(&output).unwrap();
         assert!(output.contains(";preserveAspectRatio=0;"));
         assert!(output.contains(";width=12;height=4:"));
+    }
+
+    #[test]
+    fn test_print_with_aspect_ratio_bounds() {
+        let img = DynamicImage::new_rgba8(20, 20);
+        let config = Config {
+            width: Some(12),
+            height: Some(4),
+            preserve_aspect_ratio: true,
+            ..Default::default()
+        };
+        let mut output = Vec::new();
+
+        assert_eq!(
+            iTermPrinter
+                .print(&TestKeys::new(&[]), &mut output, &img, &config)
+                .unwrap(),
+            (8, 4)
+        );
+        let output = std::str::from_utf8(&output).unwrap();
+        assert!(output.contains(";preserveAspectRatio=1;"));
+        assert!(output.contains(";width=8;height=4:"));
     }
 
     #[test]

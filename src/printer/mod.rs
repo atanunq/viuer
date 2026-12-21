@@ -135,8 +135,9 @@ impl Printer for Protocol {
 
 /// Resize a [image::DynamicImage] so that it fits within optional width and height bounds.
 /// If none are provided, terminal size is used instead.
+/// If both dimensions are provided, resize to match them exactly in terminal cells.
 pub fn resize(img: &DynamicImage, width: Option<u32>, height: Option<u32>) -> DynamicImage {
-    let (width, height) = half_block_dimensions(img, width, height);
+    let (width, height) = half_block_dimensions(img, width, height, false);
     img.resize_exact(width, height, image::imageops::FilterType::CatmullRom)
 }
 
@@ -145,13 +146,14 @@ fn half_block_dimensions(
     img: &DynamicImage,
     width: Option<u32>,
     height: Option<u32>,
+    preserve_aspect_ratio: bool,
 ) -> (u32, u32) {
-    let (w, h) = find_best_fit(img.dimensions(), width, height);
+    let (w, h) = find_best_fit(img.dimensions(), width, height, preserve_aspect_ratio);
 
     // find_best_fit returns values in terminal cells. Hence, we multiply by two
     // because a 5x10 image can fit in 5x5 cells. However, a 5x9 image will also
     // fit in 5x5 and 1 is deducted in such cases.
-    (w, 2 * h - img.height() % 2)
+    (w, (2 * h).saturating_sub(img.height() % 2))
 }
 
 /// Find the best dimensions for the printed image from its pixel dimensions and the requested bounds.
@@ -160,14 +162,27 @@ fn half_block_dimensions(
 /// The behaviour is different based on the provided width and height:
 /// - If both are None, the image will be resized to fit in the terminal. Aspect ratio is preserved.
 /// - If only one is provided and the other is None, it will fit the image in the provided boundary. Aspect ratio is preserved.
-/// - If both are provided, the image will be resized to match the new size. Aspect ratio is **not** preserved.
-fn find_best_fit(image_size: (u32, u32), width: Option<u32>, height: Option<u32>) -> (u32, u32) {
-    if let (Some(w), Some(h)) = (width, height) {
-        return (w, h);
+/// - If both are provided, use them as bounds when preserving aspect ratio, or match them exactly otherwise.
+fn find_best_fit(
+    image_size: (u32, u32),
+    width: Option<u32>,
+    height: Option<u32>,
+    preserve_aspect_ratio: bool,
+) -> (u32, u32) {
+    if !preserve_aspect_ratio {
+        if let (Some(w), Some(h)) = (width, height) {
+            return (w, h);
+        }
     }
 
     let window = window_with_cell_dimensions();
-    find_best_fit_with_window(image_size, width, height, window.as_ref())
+    find_best_fit_with_window(
+        image_size,
+        width,
+        height,
+        preserve_aspect_ratio,
+        window.as_ref(),
+    )
 }
 
 fn window_with_cell_dimensions() -> Option<WindowSize> {
@@ -185,8 +200,18 @@ fn find_best_fit_with_window(
     image_size: (u32, u32),
     width: Option<u32>,
     height: Option<u32>,
+    preserve_aspect_ratio: bool,
     window: Option<&WindowSize>,
 ) -> (u32, u32) {
+    if let (Some(w), Some(h)) = (width, height) {
+        if !preserve_aspect_ratio {
+            return (w, h);
+        }
+        if w == 0 || h == 0 {
+            return (0, 0);
+        }
+    }
+
     match window {
         Some(window) => fit_to_window(image_size, width, height, window),
         None => fit_without_cell_dimensions(image_size, width, height),
@@ -208,10 +233,10 @@ fn fit_to_window(
 ) -> (u32, u32) {
     let columns = u32::from(window.columns);
     let (max_width, max_height) = match (width, height) {
-        (Some(w), Some(h)) => return (w, h),
-        // Pass explicit widths through even if a terminal may scale them down.
+        (Some(w), Some(h)) => (w, h),
+        // A single explicit dimension does not constrain the other to the window.
         (Some(w), None) => (w, u32::MAX),
-        (None, Some(h)) => (columns, h),
+        (None, Some(h)) => (img_width, h),
         // Leave one row for the next prompt when fitting to the window.
         (None, None) => (columns, u32::from((window.rows - 1).max(1))),
     };
@@ -247,7 +272,7 @@ fn fit_without_cell_dimensions(
         }
         (Some(w), None) => fit_dimensions(img_width, img_height, w, img_height),
         (None, Some(h)) => fit_dimensions(img_width, img_height, img_width, h),
-        (Some(w), Some(h)) => (w, h),
+        (Some(w), Some(h)) => fit_dimensions(img_width, img_height, w, h),
     }
 }
 
@@ -264,26 +289,29 @@ fn fit_without_cell_dimensions(
 ///
 /// assert_eq!((30, 15), viuer::fit_dimensions(100, 100, 40, 15));
 fn fit_dimensions(width: u32, height: u32, bound_width: u32, bound_height: u32) -> (u32, u32) {
-    let bound_height = 2 * bound_height;
+    // A height bound larger than any raster image cannot affect the fit.
+    let bound_height = (2 * u64::from(bound_height)).min(u64::from(u32::MAX)) as u32;
 
     if width <= bound_width && height <= bound_height {
         return (width, std::cmp::max(1, height / 2 + height % 2));
     }
 
-    let ratio = width * bound_height;
-    let nratio = bound_width * height;
+    let ratio = u64::from(width) * u64::from(bound_height);
+    let nratio = u64::from(bound_width) * u64::from(height);
 
     let use_width = nratio <= ratio;
     let intermediate = if use_width {
-        height * bound_width / width
+        (nratio / u64::from(width)) as u32
     } else {
-        width * bound_height / height
+        (ratio / u64::from(height)) as u32
     };
 
     if use_width {
         (bound_width, std::cmp::max(1, intermediate / 2))
     } else {
-        (intermediate, std::cmp::max(1, bound_height / 2))
+        // A nonempty image still needs a column when the fitted width is below one cell.
+        let fitted_width = intermediate.max(1).min(width).min(bound_width);
+        (fitted_width, std::cmp::max(1, bound_height / 2))
     }
 }
 
@@ -432,7 +460,27 @@ mod tests {
         );
         assert_eq!(fit_to_window(image_size, None, Some(10), &window), (49, 10));
 
-        assert_eq!(fit_to_window((320, 80), None, Some(10), &window), (80, 9));
+        assert_eq!(fit_to_window((320, 80), None, Some(10), &window), (98, 10));
+    }
+
+    #[test]
+    fn fit_with_one_explicit_dimension_can_exceed_the_window() {
+        let image_size = (400, 400);
+        let window = WindowSize {
+            columns: 80,
+            rows: 24,
+            width: 800,
+            height: 480,
+        };
+
+        assert_eq!(
+            fit_to_window(image_size, None, Some(100), &window),
+            (200, 100)
+        );
+        assert_eq!(
+            fit_to_window(image_size, Some(200), None, &window),
+            (200, 100)
+        );
     }
 
     #[test]
@@ -451,15 +499,15 @@ mod tests {
         let width = None;
         let height = None;
 
-        let (w, h) = find_best_fit(BEST_FIT_LARGE_IMAGE_SIZE, width, height);
+        let (w, h) = find_best_fit(BEST_FIT_LARGE_IMAGE_SIZE, width, height, false);
         assert_eq!(w, 57);
         assert_eq!(h, 23);
 
-        let (w, h) = find_best_fit(BEST_FIT_SMALL_IMAGE_SIZE, width, height);
+        let (w, h) = find_best_fit(BEST_FIT_SMALL_IMAGE_SIZE, width, height, false);
         assert_eq!(w, 40);
         assert_eq!(h, 13);
 
-        let (w, h) = find_best_fit((160, 80), width, height);
+        let (w, h) = find_best_fit((160, 80), width, height, false);
         assert_eq!(w, 80);
         assert_eq!(h, 20);
     }
@@ -469,21 +517,21 @@ mod tests {
         let width = Some(100);
         let height = None;
 
-        let (w, h) = find_best_fit(BEST_FIT_LARGE_IMAGE_SIZE, width, height);
+        let (w, h) = find_best_fit(BEST_FIT_LARGE_IMAGE_SIZE, width, height, false);
         assert_eq!(w, 100);
         assert_eq!(h, 41);
 
-        let (w, h) = find_best_fit(BEST_FIT_SMALL_IMAGE_SIZE, width, height);
+        let (w, h) = find_best_fit(BEST_FIT_SMALL_IMAGE_SIZE, width, height, false);
         assert_eq!(w, 40);
         assert_eq!(h, 13);
 
         let width = Some(6);
-        let (w, h) = find_best_fit(BEST_FIT_SMALL_IMAGE_SIZE, width, height);
+        let (w, h) = find_best_fit(BEST_FIT_SMALL_IMAGE_SIZE, width, height, false);
         assert_eq!(w, 6);
         assert_eq!(h, 1);
 
         let width = Some(3);
-        let (w, h) = find_best_fit(BEST_FIT_SMALL_IMAGE_SIZE, width, height);
+        let (w, h) = find_best_fit(BEST_FIT_SMALL_IMAGE_SIZE, width, height, false);
         assert_eq!(w, 3);
         assert_eq!(h, 1);
     }
@@ -493,12 +541,12 @@ mod tests {
         let width = None;
         let height = Some(90);
 
-        let (w, h) = find_best_fit(BEST_FIT_LARGE_IMAGE_SIZE, width, height);
+        let (w, h) = find_best_fit(BEST_FIT_LARGE_IMAGE_SIZE, width, height, false);
         assert_eq!(w, 216);
         assert_eq!(h, 90);
 
         let height = Some(4);
-        let (w, h) = find_best_fit(BEST_FIT_SMALL_IMAGE_SIZE, width, height);
+        let (w, h) = find_best_fit(BEST_FIT_SMALL_IMAGE_SIZE, width, height, false);
         assert_eq!(w, 12);
         assert_eq!(h, 4);
     }
@@ -508,13 +556,40 @@ mod tests {
         let width = Some(15);
         let height = Some(9);
 
-        let (w, h) = find_best_fit(BEST_FIT_LARGE_IMAGE_SIZE, width, height);
+        let (w, h) = find_best_fit(BEST_FIT_LARGE_IMAGE_SIZE, width, height, false);
         assert_eq!(w, 15);
         assert_eq!(h, 9);
 
-        let (w, h) = find_best_fit(BEST_FIT_SMALL_IMAGE_SIZE, width, height);
+        let (w, h) = find_best_fit(BEST_FIT_SMALL_IMAGE_SIZE, width, height, false);
         assert_eq!(w, 15);
         assert_eq!(h, 9);
+    }
+
+    #[test]
+    fn find_best_fit_preserves_aspect_ratio_with_both_bounds() {
+        assert_eq!(
+            find_best_fit(BEST_FIT_LARGE_IMAGE_SIZE, Some(15), Some(9), true),
+            (15, 6)
+        );
+        assert_eq!(
+            find_best_fit(BEST_FIT_SMALL_IMAGE_SIZE, Some(15), Some(9), true),
+            (15, 4)
+        );
+
+        let window = WindowSize {
+            columns: 80,
+            rows: 25,
+            width: 1120,
+            height: 850,
+        };
+        assert_eq!(
+            find_best_fit_with_window((320, 160), Some(80), Some(10), true, Some(&window)),
+            (49, 10)
+        );
+        assert_eq!(
+            find_best_fit_with_window((320, 160), Some(80), Some(10), false, Some(&window)),
+            (80, 10)
+        );
     }
 
     #[test]

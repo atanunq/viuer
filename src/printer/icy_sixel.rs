@@ -38,7 +38,12 @@ impl Printer for IcySixelPrinter {
         img: &image::DynamicImage,
         config: &crate::Config,
     ) -> crate::ViuResult<(u32, u32)> {
-        let (w, h) = find_best_fit(img.dimensions(), config.width, config.height);
+        let (w, h) = find_best_fit(
+            img.dimensions(),
+            config.width,
+            config.height,
+            config.preserve_aspect_ratio,
+        );
         let (cell_width, cell_height) = terminal_cell_size();
         let resized_img = img.resize_exact(w * cell_width, h * cell_height, FilterType::Triangle);
 

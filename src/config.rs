@@ -23,6 +23,9 @@ pub struct Config {
     /// Y offset. Can be negative only when `absolute_offset` is `false`.
     /// Defaults to 0.
     pub y: i16,
+    /// Treat explicit width and height as bounds and preserve the image's aspect ratio.
+    /// Defaults to false, which uses both dimensions exactly when they are supplied.
+    pub preserve_aspect_ratio: bool,
     /// Take a note of cursor position before printing and restore it when finished.
     /// Defaults to false.
     pub restore_cursor: bool,
@@ -83,6 +86,7 @@ impl std::default::Default for Config {
             absolute_offset: true,
             x: 0,
             y: 0,
+            preserve_aspect_ratio: false,
             restore_cursor: false,
             width: None,
             height: None,

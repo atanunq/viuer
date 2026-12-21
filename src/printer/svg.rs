@@ -41,6 +41,7 @@ fn rasterize_svg(
         (svg_size.width(), svg_size.height()),
         config.width,
         config.height,
+        config.preserve_aspect_ratio,
         window,
     );
 

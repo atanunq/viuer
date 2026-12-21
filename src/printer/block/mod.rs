@@ -79,7 +79,12 @@ fn print_sub_blocks(
     {
         return Err(sample_size_error());
     }
-    let (width, rows) = find_best_fit(img.dimensions(), config.width, config.height);
+    let (width, rows) = find_best_fit(
+        img.dimensions(),
+        config.width,
+        config.height,
+        config.preserve_aspect_ratio,
+    );
     let sample_width = width
         .checked_mul(SUBPIXEL_COLUMNS)
         .filter(|&width| width > 0)
@@ -160,7 +165,12 @@ fn print_half_blocks(
     // The row writer applies the horizontal offset at the start of each row.
     adjust_offset(stdout, &Config { x: 0, ..*config })?;
 
-    let (width, height) = half_block_dimensions(img, config.width, config.height);
+    let (width, height) = half_block_dimensions(
+        img,
+        config.width,
+        config.height,
+        config.preserve_aspect_ratio,
+    );
     let img_buffer = resize_block_samples(
         img,
         width,
@@ -477,6 +487,31 @@ mod tests {
             assert_eq!(colors.fg(), Some(&fg));
             assert_eq!(colors.bg().copied(), bg);
         }
+    }
+
+    #[test]
+    fn sub_blocks_fit_tall_image_to_at_least_one_column() {
+        let img = DynamicImage::new_rgb8(100, 1000);
+        let config = Config {
+            width: Some(80),
+            height: Some(4),
+            preserve_aspect_ratio: true,
+            absolute_offset: false,
+            ..Default::default()
+        };
+        let mut stream = Ansi::new(Vec::new());
+
+        assert_eq!(
+            print_sub_blocks(&mut stream, &img, &config).unwrap(),
+            (1, 4)
+        );
+        assert_eq!(
+            std::str::from_utf8(stream.get_ref())
+                .unwrap()
+                .lines()
+                .count(),
+            4
+        );
     }
 
     #[test]

@@ -1,4 +1,5 @@
 ## Unreleased
+- Add `Config::preserve_aspect_ratio` to treat explicit width and height as bounds.
 - Add SVG rendering support under the `print-file-svg` feature flag.
 - Add `Protocol::SubBlocks` for Unicode fractional blocks and quadrants. Use it
   when auto-detection finds no graphics protocol; `Protocol::Blocks` still
