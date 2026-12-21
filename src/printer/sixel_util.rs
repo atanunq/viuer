@@ -1,4 +1,4 @@
-use crate::printer::read_key::{terminal_text, RawModeGuard};
+use crate::printer::read_key::{query_primary_device_attributes, terminal_text, RawModeGuard};
 use crate::printer::ReadKey;
 use crate::ViuResult;
 use console::{Key, Term};
@@ -17,8 +17,7 @@ pub fn is_sixel_supported() -> bool {
 /// see https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h2-Sixel-Graphics
 /// and https://vt100.net/docs/vt510-rm/DA1.html
 fn check_device_attrs(stdin: &impl ReadKey, stdout: &mut impl Write) -> ViuResult<bool> {
-    write!(stdout, "\x1b[c")?;
-    stdout.flush()?;
+    query_primary_device_attributes(stdout)?;
 
     let mut keys = Vec::new();
 
@@ -55,7 +54,6 @@ mod tests {
 
     #[test]
     fn should_detect_device_attrs() {
-        // test kitty protocol support
         let mut stdout = Vec::new();
 
         // data returned by the terminal from the query
@@ -77,7 +75,7 @@ mod tests {
         ];
         let test_stdin = TestKeys::new(&test_stdin_data);
 
-        check_device_attrs(&test_stdin, &mut stdout).unwrap();
+        assert!(check_device_attrs(&test_stdin, &mut stdout).unwrap());
         let result = std::str::from_utf8(&stdout).unwrap();
 
         assert_eq!(result, "\x1b[c");

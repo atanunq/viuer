@@ -1,13 +1,18 @@
 use super::iterm::is_iterm_terminal;
 use crate::error::{ViuError, ViuResult};
 use crate::printer::read_key::{
-    read_through_dsr, terminal_text, RawModeGuard, DSR_QUERY, DSR_REPLY,
+    query_primary_device_attributes, read_through_dsr, terminal_text, RawModeGuard, DSR_QUERY,
+    DSR_REPLY,
 };
 use crate::printer::{adjust_offset, find_best_fit, Printer, ReadKey};
 use crate::utils::terminal_size;
 use crate::{Config, Protocol};
 use base64::{engine::general_purpose, Engine};
 use console::{Key, Term};
+use crossterm::{
+    cursor::{RestorePosition, SavePosition},
+    style::{Attribute, SetAttribute},
+};
 use image::GenericImageView;
 use std::io::Write;
 use std::io::{Error, ErrorKind};
@@ -147,16 +152,17 @@ fn wait_for_dsr(stdin: &impl ReadKey, stdout: &mut impl Write) -> ViuResult {
 
 /// Query the terminal whether it can display inline images (the kitty image protocol base-line)
 fn has_remote_support(stdin: &impl ReadKey, stdout: &mut impl Write) -> ViuResult {
-    // send the query
+    // Some terminals print unknown APC commands as text. Conceal the query
+    // and restore the cursor and its attributes before continuing.
     write!(
         stdout,
-        // First query send a query for kitty image protocol
-        "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\",
+        "{SavePosition}{}\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\{}{RestorePosition}",
+        SetAttribute(Attribute::Hidden),
+        SetAttribute(Attribute::NoHidden),
     )?;
     // Then, send "primary device attributes" as a fall-back if kitty protocol is not supported.
     // This is practically implemented in all terminals and prevents a infinite loop if kitty is not supported.
-    write!(stdout, "\x1b[c")?;
-    stdout.flush()?;
+    query_primary_device_attributes(stdout)?;
 
     let mut response = Vec::new();
 
@@ -339,6 +345,9 @@ mod tests {
     use super::*;
     use image::{DynamicImage, GenericImage};
 
+    const INLINE_PROBE: &str =
+        "\x1b7\x1b[8m\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[28m\x1b8\x1b[c";
+
     #[test]
     fn test_print_local() {
         let img = DynamicImage::ImageRgba8(image::RgbaImage::new(40, 25));
@@ -438,7 +447,7 @@ mod tests {
         has_remote_support(&test_response, &mut stdout).unwrap();
         let result = std::str::from_utf8(&stdout).unwrap();
 
-        assert_eq!(result, "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
+        assert_eq!(result, INLINE_PROBE);
         assert!(test_response.reached_end());
 
         stdout.clear();
@@ -488,7 +497,7 @@ mod tests {
         has_remote_support(&test_response, &mut stdout).unwrap_err();
         let result = std::str::from_utf8(&stdout).unwrap();
 
-        assert_eq!(result, "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
+        assert_eq!(result, INLINE_PROBE);
         assert!(test_response.reached_end());
     }
 
@@ -523,7 +532,7 @@ mod tests {
         has_remote_support(&test_response, &mut stdout).unwrap();
         let result = std::str::from_utf8(&stdout).unwrap();
 
-        assert_eq!(result, "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
+        assert_eq!(result, INLINE_PROBE);
         assert!(test_response.reached_end());
 
         stdout.clear();
@@ -576,7 +585,7 @@ mod tests {
         has_remote_support(&test_response, &mut stdout).unwrap_err();
         let result = std::str::from_utf8(&stdout).unwrap();
 
-        assert_eq!(result, "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
+        assert_eq!(result, INLINE_PROBE);
         assert!(test_response.reached_end());
     }
 }
