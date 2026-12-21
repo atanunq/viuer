@@ -370,6 +370,28 @@ mod tests {
         "\x1b[6n\x1b[8m\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[28m\x1b[c";
 
     #[test]
+    fn parses_cursor_position_among_other_replies() {
+        let response = "\x1b_Gi=31;OK\x1b\\\x1b[12;34R\x1b[?1;2c";
+
+        assert_eq!(reported_cursor_position(response), Some(MoveTo(33, 11)));
+        assert_eq!(reported_cursor_position("\x1b[1;1R"), Some(MoveTo(0, 0)));
+    }
+
+    #[test]
+    fn ignores_missing_or_invalid_cursor_reports() {
+        for response in [
+            "\x1b[?1;2c",
+            "\x1b[12;34",
+            "\x1b[12R",
+            "\x1b[0;34R",
+            "\x1b[12;0R",
+            "\x1b[12;65536R",
+        ] {
+            assert_eq!(reported_cursor_position(response), None, "{response:?}");
+        }
+    }
+
+    #[test]
     fn test_print_local() {
         let img = DynamicImage::ImageRgba8(image::RgbaImage::new(40, 25));
         let config = Config {
