@@ -115,9 +115,6 @@ pub use printer::is_sixel_supported;
 /// print(&img, &Config::default()).expect("Image printing failed.");
 /// ```
 pub fn print(img: &DynamicImage, config: &Config) -> ViuResult<(u32, u32)> {
-    // Resolve before saving the cursor: the Kitty probe uses the same save slot.
-    let protocol = config.resolved_protocol();
-
     let mut stdout = std::io::stdout();
     if config.restore_cursor {
         execute!(&mut stdout, SavePosition)?;
@@ -126,7 +123,9 @@ pub fn print(img: &DynamicImage, config: &Config) -> ViuResult<(u32, u32)> {
     // This is required to get a "Term" instance for "::read_key"
     let term = Term::stdout();
 
-    let (w, h) = protocol.print(&term, &mut stdout, img, config)?;
+    let (w, h) = config
+        .resolved_protocol()
+        .print(&term, &mut stdout, img, config)?;
 
     if config.restore_cursor {
         execute!(&mut stdout, RestorePosition)?;
@@ -154,9 +153,6 @@ pub fn print(img: &DynamicImage, config: &Config) -> ViuResult<(u32, u32)> {
 /// ```
 #[cfg(feature = "print-file")]
 pub fn print_from_file<P: AsRef<Path>>(filename: P, config: &Config) -> ViuResult<(u32, u32)> {
-    // Resolve before saving the cursor: the Kitty probe uses the same save slot.
-    let protocol = config.resolved_protocol();
-
     let mut stdout = std::io::stdout();
     if config.restore_cursor {
         execute!(&mut stdout, SavePosition)?;
@@ -165,6 +161,7 @@ pub fn print_from_file<P: AsRef<Path>>(filename: P, config: &Config) -> ViuResul
     // This is required to get a "Term" instance for "::read_key"
     let term = Term::stdout();
 
+    let protocol = config.resolved_protocol();
     let (w, h) = protocol.print_from_file(&term, &mut stdout, filename, config)?;
 
     if config.restore_cursor {
