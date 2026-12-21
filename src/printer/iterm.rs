@@ -1,7 +1,9 @@
 use crate::error::ViuResult;
+use crate::printer::read_key::{read_through_dsr, RawModeGuard, DSR_QUERY, DSR_REPLY};
 use crate::printer::{adjust_offset, find_best_fit, Printer, ReadKey};
 use crate::Config;
 use base64::{engine::general_purpose, Engine};
+use console::Term;
 use image::{DynamicImage, GenericImageView, ImageEncoder};
 use std::io::Write;
 use std::sync::LazyLock;
@@ -101,6 +103,29 @@ fn print_buffer(
     Ok((w, h))
 }
 
+fn query_iterm(
+    stdin: &impl ReadKey,
+    stdout: &mut impl Write,
+    query: &str,
+) -> ViuResult<Option<String>> {
+    // The DSR marks the end of the reply even if the terminal ignores the OSC query.
+    // Reading still depends on the terminal answering the DSR.
+    write!(stdout, "\x1b]1337;{query}\x1b\\{DSR_QUERY}")?;
+    stdout.flush()?;
+
+    let (response, _) = read_through_dsr(stdin);
+    let prefix = format!("\x1b]1337;{query}=");
+    let payload = response
+        .strip_suffix(DSR_REPLY)
+        .and_then(|reply| reply.strip_prefix(&prefix))
+        .and_then(|reply| {
+            reply
+                .strip_suffix("\x1b\\")
+                .or_else(|| reply.strip_suffix('\x07'))
+        });
+    Ok(payload.map(str::to_owned))
+}
+
 /// Check if the iTerm protocol can be used
 fn check_iterm_support() -> bool {
     if is_iterm_terminal() {
@@ -130,7 +155,52 @@ fn check_iterm_support() -> bool {
         }
     }
 
-    false
+    if std::env::var("TERM_FEATURES").is_ok_and(|features| term_features_support_iterm(&features)) {
+        return true;
+    }
+
+    probe_iterm_support()
+}
+
+fn term_features_support_iterm(features: &str) -> bool {
+    // The feature string ends at the first non-alphanumeric character.
+    let codes = features
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .next()
+        .unwrap_or_default();
+
+    // The spec uses F for both FOCUS_REPORTING and FILE. iTerm2 emits one F for
+    // each, so a single F is ambiguous and should leave detection to the probes.
+    codes
+        .match_indices('F')
+        .filter(|(index, _)| matches!(codes.as_bytes().get(index + 1), None | Some(b'A'..=b'Z')))
+        .nth(1)
+        .is_some()
+}
+
+/// Probe terminals that aren't recognized by their environment variables.
+///
+/// [Terminal Feature Reporting](https://iterm2.com/feature-reporting/) defines
+/// both `TERM_FEATURES`, checked before probing, and the `OSC 1337;Capabilities` query.
+/// See [Report Cell Size](https://iterm2.com/documentation-escape-codes.html#report-cell-size)
+/// for the fallback query.
+fn probe_iterm_support() -> bool {
+    let term = Term::stdout();
+    if !term.is_term() {
+        return false;
+    }
+
+    // Keep terminal replies from being echoed while the probes are read.
+    let Ok(_raw_mode) = RawModeGuard::new() else {
+        return false;
+    };
+
+    let mut stdout = std::io::stdout();
+    // ReportCellSize is a fallback heuristic for terminals without Capabilities.
+    query_iterm(&term, &mut stdout, "Capabilities")
+        .is_ok_and(|reply| reply.is_some_and(|features| features.contains('F')))
+        || query_iterm(&term, &mut stdout, "ReportCellSize")
+            .is_ok_and(|reply| reply.is_some_and(|size| !size.is_empty()))
 }
 
 #[cfg(test)]
@@ -138,7 +208,22 @@ mod tests {
     use crate::printer::TestKeys;
 
     use super::*;
+    use console::Key;
     use image::GenericImage;
+
+    #[test]
+    fn term_features_detects_file_and_focus_codes() {
+        assert!(term_features_support_iterm("T3LrFBGsSxFP"));
+        assert!(term_features_support_iterm("FF"));
+        assert!(term_features_support_iterm("FF;future extension"));
+    }
+
+    #[test]
+    fn term_features_ignores_ambiguous_or_unrelated_codes() {
+        for features in ["", "T3LrSx", "T3FSx", "FFo", "FF12", "F;F"] {
+            assert!(!term_features_support_iterm(features), "{features:?}");
+        }
+    }
 
     #[test]
     fn test_print_with_explicit_width_and_height() {
@@ -180,5 +265,92 @@ mod tests {
             (2, 2)
         );
         assert_eq!(std::str::from_utf8(&vec).unwrap(), "\x1b[4;5H\x1b]1337;File=inline=1;preserveAspectRatio=1;size=95;width=2;height=2:iVBORw0KGgoAAAANSUhEUgAAAAIAAAADCAYAAAC56t6BAAAAJklEQVR4AQEbAOT/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACBAYIAEMAFdTlTsEAAAAASUVORK5CYII=\x07\n");
+    }
+
+    #[test]
+    fn capabilities_iterm2_should_reply() {
+        let mut vec = Vec::new();
+        let mut test_data = vec![Key::UnknownEscSeq(vec![']'])];
+        test_data.extend("1337;Capabilities=T3LrFSx".chars().map(Key::Char));
+        test_data.extend([
+            Key::UnknownEscSeq(vec!['\\']),
+            Key::UnknownEscSeq(vec!['[']),
+            Key::Char('0'),
+            Key::Char('n'),
+        ]);
+        let test_response = TestKeys::new(&test_data);
+
+        assert_eq!(
+            query_iterm(&test_response, &mut vec, "Capabilities")
+                .unwrap()
+                .as_deref(),
+            Some("T3LrFSx")
+        );
+        let stdout = std::str::from_utf8(&vec).unwrap();
+
+        assert_eq!(stdout, "\x1b]1337;Capabilities\x1b\\\x1b[5n");
+        assert!(test_response.reached_end());
+    }
+
+    #[test]
+    fn capabilities_should_handle_no_reply() {
+        let mut vec = Vec::new();
+
+        let test_data = [
+            // DSR
+            Key::UnknownEscSeq(['[', '0', 'n'].into()),
+        ];
+        let test_response = TestKeys::new(&test_data);
+
+        assert_eq!(
+            query_iterm(&test_response, &mut vec, "Capabilities").unwrap(),
+            None
+        );
+        let stdout = std::str::from_utf8(&vec).unwrap();
+
+        assert_eq!(stdout, "\x1b]1337;Capabilities\x1b\\\x1b[5n");
+        assert!(test_response.reached_end());
+    }
+
+    #[test]
+    fn reportcellsize_iterm2_should_reply() {
+        // output captured on konsole 25.08.1
+        let mut vec = Vec::new();
+
+        let mut test_data = vec![Key::UnknownEscSeq(vec![']'])];
+        test_data.extend("1337;ReportCellSize=15.0;1.0\x07".chars().map(Key::Char));
+        test_data.push(Key::UnknownEscSeq(vec!['[', '0', 'n']));
+        let test_response = TestKeys::new(&test_data);
+
+        assert_eq!(
+            query_iterm(&test_response, &mut vec, "ReportCellSize")
+                .unwrap()
+                .as_deref(),
+            Some("15.0;1.0")
+        );
+        let stdout = std::str::from_utf8(&vec).unwrap();
+
+        assert_eq!(stdout, "\x1b]1337;ReportCellSize\x1b\\\x1b[5n");
+        assert!(test_response.reached_end());
+    }
+
+    #[test]
+    fn reportcellsize_should_handle_no_reply() {
+        let mut vec = Vec::new();
+
+        let test_data = [
+            // DSR
+            Key::UnknownEscSeq(['[', '0', 'n'].into()),
+        ];
+        let test_response = TestKeys::new(&test_data);
+
+        assert_eq!(
+            query_iterm(&test_response, &mut vec, "ReportCellSize").unwrap(),
+            None
+        );
+        let stdout = std::str::from_utf8(&vec).unwrap();
+
+        assert_eq!(stdout, "\x1b]1337;ReportCellSize\x1b\\\x1b[5n");
+        assert!(test_response.reached_end());
     }
 }

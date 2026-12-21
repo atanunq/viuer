@@ -4,6 +4,8 @@
   when auto-detection finds no graphics protocol; `Protocol::Blocks` still
   selects traditional half blocks.
 - Preserve visible edge colors when resizing transparent images in both block modes.
+- Probe for iTerm2 inline image support using `OSC 1337;Capabilities`, with
+  `OSC 1337;ReportCellSize` and environment checks as fallbacks.
 
 ## 0.14.0
 - Stop enabling the unused AVIF encoder in `print-file` to reduce the number of dependencies
